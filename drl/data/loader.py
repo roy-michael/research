@@ -22,12 +22,14 @@ from config import (
     DSPConfig,
     BELLHOP_DATASET_CONFIGS,
     REAL_DATASET_CONFIGS,
+    TRANSFER_DATASET_CONFIGS,
     CLASS_UNDERWATER,
     CLASS_SURFACE,
     CLASS_NAMES,
     NUM_CLASSES,
     FEATURE_CACHE_PATH,
     REAL_FEATURE_CACHE_PATH,
+    TRANSFER_CACHE_PATH,
 )
 from dsp.feature_extractor import OfflineFeatureExtractor
 
@@ -902,4 +904,152 @@ def build_bellhop_train_test_datasets(
             print(f"  [Cache Warning] Could not save cache to {FEATURE_CACHE_PATH}: {e}")
 
     return train_dataset, test_datasets_by_snr
+
+
+def _extract_real_transfer_worker(args: Tuple[str, float, Dict[str, Any], DSPConfig, str]) -> Dict[str, Any]:
+    """Top-level multiprocessing worker for extracting features from a real WAV segment."""
+    wf, start_sec, cfg, dsp_cfg, split_label = args
+    extractor = OfflineFeatureExtractor(dsp_cfg)
+    sig, _ = load_real_wav_segment(
+        wf, start_sec=start_sec, duration_sec=dsp_cfg.segment_duration_sec, target_fs=dsp_cfg.target_fs
+    )
+    steps, dom_lobe, minute_tib_stats = extractor.extract_recording_features(
+        sig, f_low=cfg["f_low"], f_high=cfg["f_high"]
+    )
+    target_class = int(cfg["default_class"])
+    bw_mean = float(np.mean([s["bw_measured"] for s in steps]))
+    plv_mean = float(np.mean([s["plv_r"] for s in steps]))
+    snr_peak_db = float(dom_lobe.get("snr_peak", dom_lobe["peak_psd"] - dom_lobe.get("ocean_ambient_db", 0.0)))
+    meta = {
+        "dataset_name": cfg["name"],
+        "dataset_id": cfg["dataset_id"],
+        "target_class": target_class,
+        "target_class_name": CLASS_NAMES[target_class],
+        "is_surface": int(target_class == CLASS_SURFACE),
+        "is_underwater": int(target_class == CLASS_UNDERWATER),
+        "f0_true": float(dom_lobe["peak_freq"]),
+        "fw_est": cfg["fw_est"],
+        "theta_g": cfg["theta_g"],
+        "max_vz": cfg["max_vz"],
+        "source_file": os.path.basename(wf),
+        "start_sec": start_sec,
+        "split": split_label,
+        "minute_tib_stats": minute_tib_stats,
+        "bw_mean": bw_mean,
+        "plv_mean": plv_mean,
+        "snr_peak": snr_peak_db,
+    }
+    return {"steps": steps, "metadata": meta}
+
+
+def build_real_transfer_datasets(
+    dsp_cfg: DSPConfig = None,
+    dataset_configs: List[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Builds a strict file-level Train (75%) / Held-Out Test (25%) split on the clean
+    real acoustic datasets for transfer learning:
+      - Surface / Broadband (CLASS_SURFACE): `HearMyShip` (`hear_my_ship/V1`, motorized vessels)
+      - Underwater / Narrowband (CLASS_UNDERWATER): `ScooterClean` (`scooter_clean`) & `AUV` (`AUVExp_1_26`)
+    """
+    if dsp_cfg is None:
+        dsp_cfg = DSPConfig()
+    if dataset_configs is None:
+        dataset_configs = TRANSFER_DATASET_CONFIGS
+
+    if getattr(dsp_cfg, "use_cache", True) and os.path.exists(TRANSFER_CACHE_PATH):
+        try:
+            with open(TRANSFER_CACHE_PATH, "rb") as f:
+                cached = pickle.load(f)
+            if "train_dataset" in cached and "test_dataset" in cached:
+                print(f"  [Cache Hit] Loaded real transfer-learning features from {TRANSFER_CACHE_PATH}", flush=True)
+                return cached["train_dataset"], cached["test_dataset"]
+        except Exception as e:
+            print(f"  [Cache Warning] Failed to read transfer cache ({e}), re-extracting...", flush=True)
+
+    train_tasks: List[Tuple[str, float, Dict[str, Any], DSPConfig, str]] = []
+    test_tasks: List[Tuple[str, float, Dict[str, Any], DSPConfig, str]] = []
+
+    for cfg in dataset_configs:
+        ds_dir = os.path.join(dsp_cfg.base_dir, cfg["rel_path"])
+        if cfg.get("recursive", True):
+            wav_files = sorted(glob.glob(os.path.join(ds_dir, "**", "*.wav"), recursive=True))
+        else:
+            wav_files = sorted(glob.glob(os.path.join(ds_dir, "*.wav")))
+
+        if not wav_files:
+            raise FileNotFoundError(f"No WAV files found for {cfg['name']} in {ds_dir}")
+
+        if cfg["name"] == "HearMyShip":
+            wav_files = [f for f in wav_files if "Sail Boat" not in f]
+            by_cat = defaultdict(list)
+            for f in wav_files:
+                by_cat[os.path.basename(os.path.dirname(f))].append(f)
+            train_files, test_files = [], []
+            rng_split = random.Random(42)
+            for _, flist in sorted(by_cat.items()):
+                rng_split.shuffle(flist)
+                n_te = max(1, int(round(dsp_cfg.test_file_fraction * len(flist)))) if len(flist) >= 4 else 1
+                n_tr = max(1, len(flist) - n_te)
+                train_files.extend(flist[:n_tr])
+                test_files.extend(flist[n_tr:])
+        else:
+            rng_split = random.Random(42)
+            flist = list(wav_files)
+            rng_split.shuffle(flist)
+            n_te = max(2, int(round(dsp_cfg.test_file_fraction * len(flist)))) if len(flist) >= 4 else 1
+            n_tr = max(1, len(flist) - n_te)
+            train_files = flist[:n_tr]
+            test_files = flist[n_tr:]
+
+        n_tr_eps = int(cfg.get("train_eps", dsp_cfg.train_eps_per_dataset))
+        n_te_eps = int(cfg.get("test_eps", dsp_cfg.test_eps_per_dataset))
+        print(
+            f"  -> {cfg['name']:<12} ({CLASS_NAMES[cfg['default_class']]:<17}): "
+            f"{len(wav_files):4d} WAVs -> {len(train_files):3d} Train ({n_tr_eps} eps) | "
+            f"{len(test_files):3d} Held-Out Test ({n_te_eps} eps)",
+            flush=True,
+        )
+
+        for split_label, file_list, num_eps, target_tasks in (
+            ("train", train_files, n_tr_eps, train_tasks),
+            ("test", test_files, n_te_eps, test_tasks),
+        ):
+            n_per_file = max(1, (num_eps + len(file_list) - 1) // len(file_list))
+            for k in range(num_eps):
+                wf = file_list[k % len(file_list)]
+                try:
+                    fs_hdr, data_mmap = wavfile.read(wf, mmap=True)
+                except Exception:
+                    fs_hdr, data_mmap = wavfile.read(wf, mmap=False)
+                total_sec = len(data_mmap) / float(fs_hdr)
+                if total_sec <= dsp_cfg.segment_duration_sec + 2.0:
+                    start_sec = 0.0
+                else:
+                    usable_sec = max(1.0, total_sec - dsp_cfg.segment_duration_sec - 10.0)
+                    slot = k // len(file_list)
+                    frac = (slot + 0.5) / float(n_per_file)
+                    start_sec = 5.0 + frac * usable_sec
+                target_tasks.append((wf, float(start_sec), cfg, dsp_cfg, split_label))
+
+    workers = max(1, min(os.cpu_count() or 4, int(getattr(dsp_cfg, "num_workers", 4))))
+    print(f"  [Transfer Loader] Extracting DSP/TiB features ({len(train_tasks)} train, {len(test_tasks)} test) with {workers} workers...", flush=True)
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            train_dataset = list(ex.map(_extract_real_transfer_worker, train_tasks))
+            test_dataset = list(ex.map(_extract_real_transfer_worker, test_tasks))
+    else:
+        train_dataset = [_extract_real_transfer_worker(t) for t in train_tasks]
+        test_dataset = [_extract_real_transfer_worker(t) for t in test_tasks]
+
+    if getattr(dsp_cfg, "use_cache", True):
+        try:
+            os.makedirs(os.path.dirname(TRANSFER_CACHE_PATH), exist_ok=True)
+            with open(TRANSFER_CACHE_PATH, "wb") as f:
+                pickle.dump({"train_dataset": train_dataset, "test_dataset": test_dataset}, f, protocol=pickle.HIGHEST_PROTOCOL)
+            print(f"  [Cache Saved] Saved real transfer-learning features to {TRANSFER_CACHE_PATH}", flush=True)
+        except Exception as e:
+            print(f"  [Cache Warning] Could not save transfer cache: {e}", flush=True)
+
+    return train_dataset, test_dataset
 

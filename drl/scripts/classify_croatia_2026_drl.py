@@ -118,7 +118,7 @@ def classify_file_with_drl(
         )
         with torch.no_grad():
             s_tensor = torch.from_numpy(states_mat)
-            actions, _, _, _, _ = model.get_action_and_values(s_tensor, deterministic=True)
+            actions, _, _, _ = model.get_action_and_values(s_tensor, deterministic=True)
             actions_np = actions.cpu().numpy()
 
         if actions_np.shape[1] == len(CLASS_NAMES):

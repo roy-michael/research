@@ -1,182 +1,214 @@
-# Physics-Informed DRL Acoustic Detector: Architecture, Logic, and Evaluation Report
+# 2-Class Physics-Informed DRL Acoustic Vessel Classifier — Technical Report
 
-## 1. System Architecture & End-to-End Flow
-
-The Physics-Informed Deep Reinforcement Learning (DRL) detector classifies underwater acoustic recordings into three physical regimes—**Ambient Ocean Noise (`0`)**, **Underwater Scooter / DPV (`1`)**, and **Surface Vessel (`2`)**—while simultaneously predicting a physical tracking bandwidth (`bw_action_hz`) and Doppler frequency shift (`delta_f`).
-
-![DRL Detector Architecture Flowchart](output/drl_architecture_flowchart.png)
-
-<details>
-<summary>View Mermaid Flowchart Source</summary>
-
-```mermaid
-flowchart TD
-    %% 1. Audio Loading
-    subgraph IN["1. Audio Input & Preprocessing (data/loader.py)"]
-        WAV["Raw WAV File (60s Segment)"] --> PREP["load_real_wav_segment<br/>Channel 0, Zero-Mean Unit-Var, Resample to 4800 Hz"]
-    end
-
-    %% 2. DSP Feature Extraction
-    subgraph DSP["2. Offline DSP Feature Extraction (dsp/feature_extractor.py)"]
-        PREP --> WELCH["60s Welch PSD + Macro-Lobe Segmentation<br/>(compute_welch_psd, segment_macro_lobes)"]
-        WELCH --> SNR["dom_lobe + ocean_ambient_db<br/>snr_peak = peak_psd - ocean_ambient_db"]
-
-        PREP --> SLICE["0.5s Slice Loop (120 steps/min)<br/>Topographic Watershed BW (main_bw, f_dom)"]
-        SLICE --> MED["5s Median Filter (k=10)<br/>bws_med"]
-        MED --> SLIDE["6s Causal Sliding Window (12 slices)<br/>bw_mean"]
-        MED --> TIB["Causal Multiscale TiB (W = 2s..60s, tol=+/-10 Hz)<br/>step_mean_tib, step_fair_tib, step_delta_tib, step_std_tib"]
-
-        SLICE -.->|"Exported to cache/CSV<br/>(Excluded from 6-D policy)"| PLL["2nd-Order Digital PLL + Hilbert Env<br/>plv_r, inst_freq_std, masd"]
-    end
-
-    %% 3. State Selection
-    subgraph STATE["3. Stable 6-D Policy Observation (config.py: STABLE_STATE_INDICES)"]
-        TIB --> ST["s_t (6-D):<br/>0: mu_tib, 1: jain_tib, 2: delta_tib, 3: std_tib"]
-        SLIDE --> ST
-        SNR --> ST
-        ST --> NORM["Normalized Vector<br/>[mu_tib, jain_tib, delta_tib, std_tib, bw_mean, snr_peak]"]
-    end
-
-    %% 4. Actor-Critic Network
-    subgraph AGENT["4. PIML Actor-Critic Policy (rl/agent.py)"]
-        NORM --> SHARED["Shared MLP (6 -> 64 -> 64)"]
-        SHARED --> ACTOR["Actor Head: 5-D Action<br/>[delta_f, bw_norm, logit_Amb, logit_UW, logit_Surf]"]
-        SHARED --> VR["Reward Critic V_R(s_t)"]
-        SHARED --> VC["Cost Critic V_C(s_t)"]
-    end
-
-    %% 5. Training & Reward / CPO Logic
-    subgraph ENV["5. Training Environment: Reward & CPO Constraints (rl/env.py)"]
-        ACTOR --> DEC["Decode Action:<br/>pred_class = argmax(logits)<br/>bw_action_hz = 70 + 12 * clip(bw_norm, -5, 5)"]
-
-        DEC --> CR["class_reward:<br/>(+2.0 if correct else -2.0) + 0.65 * tanh(margin)"]
-        DEC --> BWR["bw_fit_reward:<br/>exp(-0.04 * |bw_action_hz - target_bw_hz|)"]
-        DEC --> PHYS{"fairness_regime_reward (phys_ok)"}
-
-        PHYS -->|"pred = 0 (Ambient)"| P0["+1.0 if snr < 12 dB<br/>OR (bw < 45 Hz & dtib > -0.15)<br/>else -0.5"]
-        PHYS -->|"pred = 1 (Underwater)"| P1["+1.0 if bw < 55 Hz<br/>& dtib > -0.15 & jain >= 0.90<br/>else -0.5"]
-        PHYS -->|"pred = 2 (Surface)"| P2["+1.0 if snr >= 10.5 dB<br/>& (bw >= 40 Hz OR dtib < -0.15)<br/>else -0.5"]
-
-        CR --> REW["total reward =<br/>class_reward + bw_fit_reward + phys_ok"]
-        BWR --> REW
-        P0 --> REW
-        P1 --> REW
-        P2 --> REW
-
-        DEC --> COST["CPO Safety Cost (cost_limit = 0.05):<br/>max(kinematic_violation, coherence_violation)"]
-        REW --> UPD["PPO / CPO Update +<br/>0.60 * CrossEntropyLoss(weight=[1.0, 1.0, 1.35])"]
-        COST --> UPD
-        UPD --> CKPT["Save Checkpoints (main.py)<br/>ppo_model.pt / cpo_model.pt"]
-    end
-
-    %% 6. Blind / New Dataset Inference
-    subgraph INF["6. Inference on New Datasets (scripts/classify_croatia_2026_drl.py)"]
-        CKPT --> LOAD["Load cpo_model.pt (eval mode)"]
-        NORM -->|"New 60s WAV Chunks"| LOAD
-        LOAD --> DET["Deterministic Forward Pass<br/>Softmax Probs & pred_class per 0.5s step"]
-        DET --> OUT["Per-Minute Majority Vote,<br/>Timeline Plots & CSV Export"]
-    end
-```
-
-</details>
+**Pipeline:** `BELLHOP` Synthetic Pre-Training $\rightarrow$ Zero-Shot Sim-to-Real Validation & Held-Out Testing on Clean Real Hydrophone Datasets  
+**Classes:** `0: Underwater Vessel` (Scooter / AUV) vs. `1: Surface Vessel` (Motorized Ship / Boat)  
+**Agent:** Physics-Informed Multi-Head Vector-Reward PPO (`PIMLActorCritic`)
 
 ---
 
-## 2. Component Breakdown
+## 1. System Architecture & Data Flow
 
-### 2.1 Audio Loading & Preprocessing ([`drl/data/loader.py`](file:///d:/dev/research/drl/data/loader.py#L30-L68))
-* [`load_real_wav_segment`](file:///d:/dev/research/drl/data/loader.py#L30-L68) reads 60-second segments (channel `0` if multichannel), subtracts the mean, scales to unit variance, and resamples via `scipy.signal.resample_poly` to `target_fs = 4800.0` Hz.
-* Datasets are split at the **file level** into 75% training (`18` minutes/dataset) and 25% held-out test (`6` minutes/dataset), plus BELLHOP synthetic episodes during training, and cached to [`extracted_features_cache.pkl`](file:///d:/dev/research/drl/output/extracted_features_cache.pkl).
-* For `BuoyAmbient`, [`loader.py#L316-L324`](file:///d:/dev/research/drl/data/loader.py#L316-L324) separates passing surface vessels from calm ambient baseline (`21` `Ambient Noise` minutes and `3` `Surface Vessel` minutes in the current cache).
+The pipeline separates **synthetic training** from **real-world transfer validation and testing**:
 
-### 2.2 Offline DSP Feature Extraction ([`drl/dsp/feature_extractor.py`](file:///d:/dev/research/drl/dsp/feature_extractor.py#L292-L437))
-1. **Macro-Lobe & SNR (`60` s)**: `compute_welch_psd` and `segment_macro_lobes` identify the dominant spectral lobe (`dom_lobe`) and ambient noise floor (`ocean_ambient_db`), yielding `snr_peak = peak_psd - ocean_ambient_db`.
-2. **Instantaneous Bandwidth (`0.5` s slices)**: `compute_single_slice_watershed_bandwidth` tracks `main_bw` and `f_dom` every `0.5` s (`120` steps/minute). A 5-second median filter (`k = 10` slices) produces `bws_med`.
-3. **Multiscale Time-in-Band (TiB) & Jain's Fairness**: Sweeps window scales $W \in \{2, 4, \dots, 60\}$ s in `2` s increments. Within each $W$-second block, TiB is the fraction of `bws_med` slices within $\pm 10$ Hz of the block median:
-   * `step_mean_tib` ($\mu_{\text{TiB}}$): Mean TiB across scales $W$.
-   * `step_std_tib` ($\sigma_{\text{TiB}}$): Standard deviation across scales $W$.
-   * `step_delta_tib` ($\Delta\text{TiB}$): `TiB(W_end) - TiB(2s)`.
-   * `step_fair_tib` ($J_{\text{TiB}}$): Jain's Fairness Index $J(x) = \frac{(\sum x_i)^2}{n \sum x_i^2}$ across the multiscale TiB curve.
-4. **Digital PLL & Envelope (Exported, Excluded from Policy)**: `run_slice_digital_pll` and `compute_masd` compute `plv_r`, `inst_freq_std`, and `masd` per `0.5` s slice.
+- **Training (`train_env`)**: Purely **BELLHOP** acoustic ray-tracing synthetic data (`bellhop.exe` via `arlpy.uwapm` + Pierson-Moskowitz sea surface waves + Wenz-Knudsen $1/f$ ocean noise across `SNR ∈ [-10, +20] dB`). No real recordings are ever used to update model weights.
+- **Validation (`val_env`) & Held-Out Test (`test_env`)**: Strict file-level disjoint splits (`75%` Validation / `25%` Held-Out Test) from clean real hydrophone datasets:
+  - **Surface / Broadband (`CLASS_SURFACE = 1`)**: `HearMyShip` (`D:\RoyStudies\Recordings\hear_my_ship\V1`, excluding unmotorized `Sail Boat` files).
+  - **Underwater / Narrowband (`CLASS_UNDERWATER = 0`)**: `ScooterClean` (`D:\RoyStudies\Recordings\scooter_clean`) and `AUV` (`D:\RoyStudies\Recordings\AUVExp_1_26`).
+- **Modular RL Separation (`drl/rl/`)**:
+  - `types.py`: Separates **Functional/Runtime Datatypes** (`StateContext`, `ActionDecision`, `StepOutcome`, `RolloutBatch`) from **Metrics/Statistics Datatypes** (`StepStats`, `TrainingHistory`, `DatasetEvalStats`, `BinaryPRStats`, `SNREvalStats`).
+  - `env.py`: `AcousticPIMLEnv.step` separates `_build_state_context()`, `_process_agent_input()`, `_compute_step_outcome()`, `_advance_step()`, and `_build_step_stats()`.
+  - `agent.py`: `PIMLActorCritic` + modular PPO rollout, vector advantage normalization, and per-head clipped surrogate updates.
 
 ---
 
-## 3. Stable 6-D Policy Observation Space
+## 2. BELLHOP Acoustic Signal Simulation (Frequency & Bandwidth)
 
-In [`drl/config.py`](file:///d:/dev/research/drl/config.py#L114-L124) and [`drl/rl/env.py`](file:///d:/dev/research/drl/rl/env.py#L36-L81), the policy observes only the **6 stable features** (`STABLE_STATE_INDICES = (0, 1, 2, 3, 4, 8)`):
+Synthetic episodes (`60 s` at `fs = 4800 Hz`) are generated in `drl/data/loader.py` by combining **BELLHOP** eigenray propagation (`bellhop.exe` via `arlpy.uwapm`) with **Pierson-Moskowitz** sea-surface dynamics:
 
-| Index in `s_t` | Feature | Normalization | Role in Detection |
-| :--- | :--- | :--- | :--- |
-| `0` | Causal `mean_tib` | `(mu_tib - 0.78) * 4.5` | Separates steady Underwater (`~0.96–1.00`) from drifting Surface/Ambient (`~0.50–0.58`) |
-| `1` | Causal `jain_tib` | `(jain_tib - 0.96) * 22.0` | Measures scale uniformity across `W = 2s..60s` |
-| `2` | Causal `delta_tib` | `(delta_tib + 0.18) * 4.5` | Captures negative scale drift in cavitating/ambient signals |
-| `3` | Causal `std_tib` | `(std_tib - 0.065) * 18.0` | Measures scale dispersion |
-| `4` | 6 s Sliding `bw_mean` | `(bw_mean - 55.0) / 35.0` | Separates narrowband Underwater (`~20–27` Hz) from broadband Surface (`~102–163` Hz) |
-| `8` | Recording `snr_peak` | `(snr_peak - 8.0) / 6.0` | Breaks the Ambient (`~9.1` dB) vs. Surface (`~19.5–20.2` dB) TiB overlap |
+### 2.1 BELLHOP Eigenray Propagation (`generate_bellhop_multipath_rays`)
+For each episode, a 2-D underwater acoustic environment is randomized:
+- **Geometry**: water depth `max_depth ∈ [35, 220] m`, hydrophone depth `rx_depth ∈ [10, max_depth - 8] m`, horizontal range `rx_range ∈ [150, 3000] m`.
+- **Oceanography & Seabed**: randomly selected sound speed profile (`thermocline`, `isovelocity`, or `surface_duct`) and sediment bottom (`bottom_soundspeed ∈ [1520, 1850] m/s`, density `1500–2100 kg/m³`, absorption `0.1–1.0 dB/λ`).
+- **Ray Tracing**: `nbeams = 200` across `[-80°, +80°]` at center frequency `f0`, keeping up to the 32 strongest eigenray arrivals $(\tau_i, A_i, n_{\text{surf}, i}, n_{\text{bot}, i}, \theta_{g,i})$.
 
-The noisy `0.5` s slice-level features (`5: masd`, `6: plv_r`, `7: inst_freq_std`) are omitted from the policy input because they fluctuate rapidly and overlap heavily across all five real datasets.
+### 2.2 Carrier Frequency & Analysis Band (`f0`, `[f_low, f_high]`)
+- **Surface Vessel** (`tx_depth ∈ [0.3, 3.5] m`): `f0 ∈ [60, 480] Hz`, features extracted in `[20, 1000] Hz`.
+- **Underwater Vessel** (`tx_depth ∈ [8.0, max_depth - 8] m`): `f0 ∈ [250, 1100] Hz`, features extracted in `[200, 1600] Hz`.
+- Both classes deliberately overlap in `[250, 480] Hz` so the policy cannot rely on carrier frequency alone and must learn bandwidth, TiB fairness, and phase-coherence physics.
 
-![DRL 9-D State Features Minute-by-Minute](output/drl_state_features_over_time.png)
+### 2.3 How Bandwidth Broadening vs. Narrowband Coherence is Synthesized
+Each eigenray $i$ is summed as $p_{\text{rx}}(t) = f_{\text{env}}(t)\sum_i |A_i|\cos\big(2\pi f_0 (t - \tau_i) + \phi_{\text{FM}}(t) + \phi_{\text{surf}, i}(t) + \angle A_i\big)$:
 
-![Per-Minute Multiscale Fairness Over Time](output/drl_multiscale_feature_fairness_over_time.png)
+- **Surface Vessel (Broadband / Dispersed, `BW ≈ 235 Hz`, `ΔTiB ≈ -0.362`)**:
+  1. *Wave-driven FM smearing*: instantaneous frequency deviation `3.5 * v_wave + 2.0 * N(0, 1)` (smoothed over `0.15 s`) driven by Pierson-Moskowitz orbital velocity `v_wave` (`wind_speed ∈ [2.5, 14.0] m/s`).
+  2. *Air-water cavity AM fading*: multiplicative envelope `f_env(t) = clip(1.0 + 0.7 * h_t + 0.4 * N(0, 1), 0.05, 2.5)` (smoothed over `0.08 s`), generating amplitude-modulation sidebands that broaden the watershed bandwidth.
+  3. *Surface-bounce phase modulation*: shallow rays undergo surface reflections with wave-height Doppler `n_surf * (4π f0 / c) * h_t * sin(θ_g)` plus random-walk micro-scattering (`cumsum(N(0, 0.08))`).
+- **Underwater Vessel (Narrowband / Phase-Locked, `BW ≈ 47 Hz`, `PLL R ≈ 0.976`, `ΔTiB ≈ -0.077`)**:
+  1. *Stable electric propulsion*: minimal FM jitter `0.15 * sin(2π * 0.05 * t)` Hz and constant envelope `f_env(t) = 1.0`.
+  2. *Rayleigh scattering attenuation*: steeper grazing angles $\theta_g$ on deep-source surface bounces yield large Rayleigh roughness $g = 2 k \sigma_h \sin\theta_g$, attenuating surface-reflected rays by `0.25 * exp(-0.5 * (n_surf * g)^2)` so direct and bottom paths dominate.
 
----
-
-## 4. Reward Formulation & CPO Safety Constraints
-
-In [`AcousticPIMLEnv.step()`](file:///d:/dev/research/drl/rl/env.py#L80-L165), the actor outputs a 5-D action `[delta_f, bw_norm, logit_Amb, logit_UW, logit_Surf]` and receives:
-
-$$\text{reward} = \text{class\_reward} + \text{bw\_fit\_reward} + \text{fairness\_regime\_reward}$$
-
-1. **`class_reward`**: `+2.0` if `pred_class == target_class` else `-2.0`, plus `0.65 * tanh(z_target - max_{j != target} z_j)`.
-2. **`bw_fit_reward`**: `exp(-0.04 * |bw_action_hz - target_bw_hz|)`, where `bw_action_hz = 70.0 + 12.0 * clip(bw_norm, -5, 5)`.
-3. **`fairness_regime_reward` (`phys_ok`, `+1.0` or `-0.5`)**:
-   * **Ambient (`0`)**: `snr_peak < 12.0` dB OR (`bw_mean < 45.0` Hz and `delta_tib > -0.15`).
-   * **Underwater (`1`)**: `bw_mean < 55.0` Hz AND `delta_tib > -0.15` AND `jain_tib >= 0.90`.
-   * **Surface (`2`)**: `snr_peak >= 10.5` dB AND (`bw_mean >= 40.0` Hz OR `delta_tib < -0.15`).
-4. **CPO Safety Cost (`cost_limit = 0.05`)**: `cost = max(kinematic_violation, coherence_violation)`, enforcing physical Doppler limits on `delta_f` and preventing extreme bandwidth/class contradictions.
-5. **Auxiliary Classification Loss ([`rl/agent.py#L175-L191`](file:///d:/dev/research/drl/rl/agent.py#L175-L191))**: `0.60 * CrossEntropyLoss(weight=[1.0, 1.0, 1.35])` on `action[:, 2:5]`.
+### 2.4 Controlled Ocean Noise Injection (`add_ocean_noise_at_snr`)
+Clean signals are normalized to zero-mean unit-variance and summed with Wenz-Knudsen $1/f$ marine noise (high-passed above `40 Hz` + pink filter) scaled by $10^{-\text{SNR}_{\text{dB}}/20}$ (`[-10, +20] dB` in training; `{-10, -5, 0, +5, +10, +15} dB` in BELLHOP testing).
 
 ---
 
-## 5. Observed Training, Held-Out Test, and `croatia-2026` Results
+## 3. Dataset Sizes & Feature Distributions
 
-### 5.1 Disjoint Train vs. Held-Out Test Evaluation ([`drl/main.py`](file:///d:/dev/research/drl/main.py))
+Each step corresponds to a `0.5 s` sliding-window acoustic state vector.
 
-| Dataset | Policy | Train Acc | Test Acc | Test Cost | Test Reward | BW Gate | Target BW |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **HaifaBay** | PIML-PPO | `87.5%` | `50.0%` | `0.000` | `+1.182` | `65.1 Hz` | `76.1 Hz` |
-| **HaifaBay** | PIML-CPO | `86.4%` | `50.0%` | `0.000` | `+1.161` | `66.7 Hz` | `76.1 Hz` |
-| **Croatia** | PIML-PPO | `100.0%` | `100.0%` | `0.000` | `+3.841` | `59.4 Hz` | `20.4 Hz` |
-| **Croatia** | PIML-CPO | `100.0%` | `100.0%` | `0.000` | `+3.752` | `63.4 Hz` | `20.4 Hz` |
-| **AUV** | PIML-PPO | `98.8%` | `71.8%` | `0.000` | `+2.049` | `63.5 Hz` | `27.5 Hz` |
-| **AUV** | PIML-CPO | `90.6%` | `66.7%` | `0.000` | `+1.752` | `66.3 Hz` | `27.5 Hz` |
-| **BuoyAmbient** | PIML-PPO | `92.9%` | `63.7%` | `0.000` | `+1.811` | `71.6 Hz` | `31.8 Hz` |
-| **BuoyAmbient** | PIML-CPO | `94.4%` | `64.4%` | `0.000` | `+1.876` | `71.0 Hz` | `31.8 Hz` |
-| **HearMyShip** | PIML-PPO | `90.7%` | `100.0%` | `0.000` | `+3.676` | `73.2 Hz` | `124.8 Hz` |
-| **HearMyShip** | PIML-CPO | `92.8%` | `95.0%` | `0.000` | `+3.380` | `71.9 Hz` | `124.8 Hz` |
+| Split | Dataset | Episodes | 0.5s Step Samples | Audio Duration |
+| :--- | :--- | :---: | :---: | :---: |
+| **Train (BELLHOP Synthetic)** | `BELLHOP_Underwater` | 150 | 18,000 | 150.0 mins |
+| | `BELLHOP_Surface` | 150 | 18,000 | 150.0 mins |
+| | **Total Train** | **300** | **36,000** | **300.0 mins** |
+| **Validation (Real Transfer)** | `HearMyShip` *(Surface, ~20s/file)* | 60 | 2,380 | 19.8 mins |
+| | `ScooterClean` *(Underwater)* | 30 | 3,600 | 30.0 mins |
+| | `AUV` *(Underwater)* | 30 | 3,264 | 27.2 mins |
+| | **Total Validation** | **120** | **9,244** | **77.0 mins** |
+| **Test (Real Held-Out)** | `HearMyShip` *(Surface, ~20s/file)* | 20 | 800 | 6.7 mins |
+| | `ScooterClean` *(Underwater)* | 10 | 1,200 | 10.0 mins |
+| | `AUV` *(Underwater)* | 10 | 1,110 | 9.2 mins |
+| | **Total Real Test** | **40** | **3,110** | **25.9 mins** |
+| **Test (BELLHOP Multi-SNR)** | `BELLHOP_Underwater` *(6 SNRs × 25)* | 150 | 18,000 | 150.0 mins |
+| | `BELLHOP_Surface` *(6 SNRs × 25)* | 150 | 18,000 | 150.0 mins |
+| | **Total BELLHOP Test** | **300** | **36,000** | **300.0 mins** |
 
-* **Per-Class Held-Out Test Accuracy**:
-  * **Ambient Noise**: `95.6%` (PPO) | `96.7%` (CPO)
-  * **Underwater Scooter**: `85.9%` (PPO) | `83.3%` (CPO)
-  * **Surface Vessel**: `50.0%` (PPO) | `49.0%` (CPO)
+### Extracted Acoustic Feature Means
 
-### 5.2 Blind Inference on `croatia-2026` ([`classify_croatia_2026_drl.py`](file:///d:/dev/research/drl/scripts/classify_croatia_2026_drl.py))
-Running the saved [`cpo_model.pt`](file:///d:/dev/research/drl/output/cpo_model.pt) checkpoint on `D:\RoyStudies\Recordings\croatia-2026` (output in [`croatia_2026_drl_predictions.csv`](file:///d:/dev/research/drl/output/croatia_2026_drl_detection/croatia_2026_drl_predictions.csv)):
-* `audacity-scooter-round1.wav` (`34` mins): `34` Underwater Scooter
-* `audacity-scooter-round2.wav` (`27` mins): `27` Underwater Scooter
-* `audacity-scooter-round3.wav` (`11` mins): `10` Underwater Scooter, `1` Surface Vessel
-* `audacity-vessel-round2.wav` (`11` mins): `11` Underwater Scooter
-* `audacity-vessel-round3.wav` (`7` mins): `7` Underwater Scooter
-* `audacity-vessels-round1.wav` (`11` mins): `1` Surface Vessel, `10` Underwater Scooter
+| Dataset | Class | `f_dom` (Hz) | `BW` (Hz) | `PLL R` | `SNR` (dB) | `MeanTiB` | `JainFair` | `ΔTiB` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `BELLHOP_Underwater` | Underwater | 702.0 | 47.1 | 0.976 | 28.6 | 0.92 | 0.991 | -0.077 |
+| `BELLHOP_Surface` | Surface | 256.7 | 235.3 | 0.578 | 26.1 | 0.50 | 0.939 | -0.362 |
+| `HearMyShip` | Surface | 176.7 | 123.0 | 0.387 | 17.1 | 0.52 | 0.817 | -0.449 |
+| `ScooterClean` | Underwater | 585.6 | 29.8 | 0.521 | 18.1 | 0.95 | 0.999 | -0.058 |
+| `AUV` | Underwater | 770.7 | 29.6 | 0.418 | 9.7 | 0.96 | 0.996 | -0.044 |
 
 ---
 
-## 6. Key Limitations & Recommended Next Improvements
+## 4. Observation, Action, and Policy Mathematics
 
-1. **Single-Lobe Blindness on Narrowband Surface Vessels**:
-   * Three of the six `HaifaBay` test segments (`bw = 21.2–30.8` Hz, `mu_tib = 0.965–0.989`, `fair = 0.999–1.000`, `f_dom = 673–831` Hz) look identical to `Underwater Scooter` across all currently exported DSP features because [`OfflineFeatureExtractor`](file:///d:/dev/research/drl/dsp/feature_extractor.py#L292-L437) only tracks the single dominant macro-lobe after downsampling to `4800` Hz.
-   * **Fix**: Add a **low-frequency diesel/rumble vs. mid-band power ratio** (`20–250` Hz vs. `300–1200` Hz), **multi-lobe count / spectral flatness**, and **pre-downsampling cavitation (`1–10` kHz) + DEMON blade-rate features**.
-2. **50 Hz Mains Harmonics in Field Recordings (`croatia-2026`)**:
-   * Without a `50` Hz harmonic notch comb prior to [`OfflineFeatureExtractor`](file:///d:/dev/research/drl/dsp/feature_extractor.py#L292-L437), stationary electrical hum locks `TiB` near `1.0` and causes vessel recordings to be classified as `Underwater Scooter`.
-   * **Fix**: Apply the `50` Hz harmonic notch bank from [`classify_croatia_blind.py`](file:///d:/dev/research/drl/scripts/classify_croatia_blind.py#L41-L47) as an optional preprocessing step before feature extraction.
+### 4.1 Observation Space ($s_t \in \mathbb{R}^7$)
+Defined by `STABLE_STATE_INDICES = (0, 1, 2, 3, 4, 8, 9)` in `drl/config.py`:
+$$s_t = \big[\mu_{\mathrm{TiB}},\; J_{\mathrm{TiB}},\; \Delta\mathrm{TiB},\; \sigma_{\mathrm{TiB}},\; \mathrm{BW}_{\text{mean}},\; \mathrm{SNR}_{\text{peak}},\; \mathrm{BW}_{\text{pedestal}}\big]$$
+
+### 4.2 Function-Based Action Decoding (`default_action_fn` + `state_action_hooks`)
+The actor network outputs a 2-D continuous Gaussian policy $\pi_\theta(a_t \mid s_t) = \mathcal{N}(\mu_\theta(s_t), \operatorname{diag}(\sigma^2))$ over raw class logits $a_t \in \mathbb{R}^2$.  
+In `env._process_agent_input(action, state_context)`:
+1. Logits are clipped to $[-5, 5]$: $z = \operatorname{clip}(a_t, -5, 5) = [z_0, z_1]$.
+2. Class probabilities are computed via softmax:
+   $$p_c = \frac{\exp(z_c - \max_j z_j)}{\sum_{j=0}^{1} \exp(z_j - \max_j z_j)}, \quad c \in \{0, 1\}$$
+3. Predicted class is $\hat{y} = \arg\max_c z_c$, with decision logit margin $|z_1 - z_0|$.
+4. Optional `state_action_hooks` `(ActionDecision, StateContext) -> ActionDecision` can inject custom state-dependent logic before reward evaluation.
+
+### 4.3 Vector-Reward PPO Policy Update
+Instead of collapsing the reward vector to a scalar before optimization, `PIMLActorCritic` maintains an 8-head critic $V_\phi(s_t) \in \mathbb{R}^8$ and optimizes each reward head independently:
+1. **Discounted Vector Returns**: $G_{t,k} = \sum_{l \ge 0} \gamma^l r_{t+l, k}$ ($\gamma = 0.99$) for each component $k \in \{0,\dots,7\}$.
+2. **Per-Component Advantage Normalization**:
+   $$A_{t,k} = \frac{(G_{t,k} - V_{\phi,k}(s_t)) - \mu_k}{\sigma_k + 10^{-8}}$$
+3. **Per-Component Clipped PPO Surrogate Loss**:
+   $$L_k^{\mathrm{CLIP}}(\theta) = -\mathbb{E}_t\Big[\min\big(\rho_t(\theta) A_{t,k},\; \operatorname{clip}(\rho_t(\theta), 1-\epsilon, 1+\epsilon) A_{t,k}\big)\Big], \quad \rho_t(\theta) = \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\theta_{\text{old}}}(a_t \mid s_t)}$$
+4. **Total Objective** (`update_iters = 8`, `clip_eps = 0.2`, `entropy_coef = 0.01`):
+   $$\mathcal{L}(\theta, \phi) = \sum_{k=0}^{7} w_k L_k^{\mathrm{CLIP}}(\theta) + \frac{1}{2}\sum_{k=0}^{7}\mathbb{E}_t\big[(V_{\phi,k}(s_t) - G_{t,k})^2\big] - 0.01\,\mathcal{H}(\pi_\theta(\cdot \mid s_t))$$
+
+---
+
+## 5. 8-D Physics-Informed Vector Reward Mathematics
+
+Defined in `compute_state_reward_vector` (`drl/rl/env.py`) using `PHYSICS_REGIME_PARAMS` and `REWARD_WEIGHTS` (`drl/config.py`):
+
+### 5.1 Classification Head ($k = 0$, label-dependent)
+$$r_{\text{class}} = \mathbb{I}[\hat{y} = y] - \mathbb{I}[\hat{y} \neq y] + 0.5\tanh(z_y - z_{1-y})$$
+
+### 5.2 Continuous Physical Consistency Heads ($k = 1,\dots,7$, label-independent)
+For each acoustic feature $x$ with physics-informed `(threshold, signed_scale)` $= (\tau, s)$:
+$$\text{uw\_affinity}(x; \tau, s) = \tanh\!\left(\frac{x - \tau}{s}\right), \qquad r_{\text{phys}}(\hat{y}, x) = \begin{cases} +\text{uw\_affinity}(x), & \hat{y} = 0\text{ (Underwater)} \\ -\text{uw\_affinity}(x), & \hat{y} = 1\text{ (Surface)} \end{cases}$$
+- **Sign of $s$**: $s > 0$ means values **above** $\tau$ favor Underwater; $s < 0$ means values **below** $\tau$ favor Underwater.
+- **Magnitude $|s|$**: Transition width in physical units ($|x - \tau| = |s| \implies \pm 0.76$; $|x - \tau| = 2|s| \implies \pm 0.96$).
+
+| Index | Component | Weight $w_k$ | Feature(s) | $(\tau, s)$ Parameters |
+| :---: | :--- | :---: | :--- | :--- |
+| `0` | `class` | `1.00` | Logits $z_0, z_1$, label $y$ | Accuracy $\pm 1.0 + 0.5\tanh(z_y - z_{1-y})$ |
+| `1` | `mean_tib` | `0.15` | `minute_mean_tib` ($\mu_{\mathrm{TiB}}$) | `(0.70, +0.15)` |
+| `2` | `std_tib` | `0.15` | `minute_std_tib` ($\sigma_{\mathrm{TiB}}$) | `(0.06, -0.03)` |
+| `3` | `jain_tib` | `0.20` | `minute_fair_tib` ($J_{\mathrm{TiB}}$) | `(0.94, +0.04)` |
+| `4` | `delta_tib` | `0.20` | `minute_delta_tib` ($\Delta\mathrm{TiB}$) | `(-0.15, +0.10)` |
+| `5` | `bw_regime` | `0.35` | `bw_mean`, `pedestal_bw_mean` | `0.5 * [score(65.0, -25.0) + score(90.0, -30.0)]` |
+| `6` | `pll_coherence` | `0.25` | `plv_r`, `inst_freq_std`, `masd` | Mean of `(0.50, +0.20)`, `(6.0, -3.0)`, `(0.008, -0.004)` |
+| `7` | `spectral_tilt` | `0.20` | `low_mid_ratio_db` (if `snr_peak >= 6 dB`) | `(0.0, -6.0)`, else `0.0` |
+
+### 5.3 Diagnostic Cost Metric (`cost`)
+`cost` $\in \{0.0, 1.0\}$ is logged as an observability metric (not used in PPO gradients) when a prediction strongly contradicts segment physics:
+- $\hat{y} = \text{Surface}$ when $\mathrm{BW} < 25\text{ Hz}$, $\Delta\mathrm{TiB} > -0.05$, and $J_{\mathrm{TiB}} \ge 0.98$; or
+- $\hat{y} = \text{Underwater}$ when $\mathrm{BW} > 80\text{ Hz}$ and $\Delta\mathrm{TiB} < -0.30$.
+
+---
+
+## 6. Experimental Results (45 Epochs, Pure Synthetic Training)
+
+### 6.1 Train / Validation / Held-Out Test Summary
+
+| Split | Acc (%) | Precision | Recall | F1 | P(True) | Margin | Cost | Mean Reward | TP / FP / TN / FN |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Train (BELLHOP)** | 90.12% | 0.906 | 0.895 | 0.901 | 0.653 | 0.740 | 0.012 | +2.020 | 16118 / 1674 / 16326 / 1882 |
+| **Validation (Real)** | 89.44% | 0.858 | 0.707 | 0.775 | 0.626 | 0.616 | 0.008 | +1.797 | 1683 / 279 / 6585 / 697 |
+| **Held-Out Test (Real)** | **92.41%** | **0.877** | **0.820** | **0.848** | **0.634** | **0.601** | **0.010** | **+1.830** | **656 / 92 / 2218 / 144** |
+
+### 6.2 Per-Dataset Held-Out Real Test Breakdown
+- `HearMyShip` (Surface Vessel): **82.0%** (`Cost = 0.022`, `Reward = +1.760`)
+- `ScooterClean` (Underwater Vessel): **98.3%** (`Cost = 0.000`, `Reward = +1.901`)
+- `AUV` (Underwater Vessel): **93.5%** (`Cost = 0.013`, `Reward = +1.804`)
+- **Aggregate Class Accuracy**: Underwater Vessel = **96.0%**, Surface Vessel = **82.0%**
+
+### 6.3 8-D Reward Component Means
+
+| Component | Train Mean | Validation Mean | Held-Out Test Mean |
+| :--- | :---: | :---: | :---: |
+| `class` | +1.0649 | +1.0135 | +1.0888 |
+| `mean_tib` | +0.1225 | +0.1227 | +0.1208 |
+| `std_tib` | +0.1169 | +0.1118 | +0.1174 |
+| `jain_tib` | +0.0879 | +0.1554 | +0.1533 |
+| `delta_tib` | +0.1612 | +0.1382 | +0.1389 |
+| `bw_regime` | +0.2933 | +0.3034 | +0.2885 |
+| `pll_coherence` | +0.1186 | +0.0474 | +0.0196 |
+| `spectral_tilt` | +0.0544 | -0.0957 | -0.0973 |
+
+### 6.4 Precision-Recall Across SNR Levels
+
+**BELLHOP Multi-SNR Held-Out Test:**
+
+| SNR (dB) | Accuracy | Surface P / R / AP | Underwater P / R / AP |
+| :---: | :---: | :---: | :---: |
+| `-10.0` | 89.6% | 0.954 / 0.832 / 0.9763 | 0.851 / 0.960 / 0.9846 |
+| `-5.0` | 71.4% | 0.735 / 0.669 / 0.8013 | 0.696 / 0.759 / 0.8820 |
+| `+0.0` | 81.7% | 0.832 / 0.795 / 0.9056 | 0.804 / 0.840 / 0.9436 |
+| `+5.0` | 92.0% | 0.957 / 0.880 / 0.9715 | 0.889 / 0.960 / 0.9831 |
+| `+10.0` | 100.0% | 1.000 / 0.999 / 1.0000 | 0.999 / 1.000 / 1.0000 |
+| `+15.0` | 98.0% | 0.962 / 1.000 / 0.9989 | 1.000 / 0.960 / 0.9989 |
+
+**Real Hydrophone Held-Out Test (SNR-Binned):**
+
+| Mean SNR (dB) | Accuracy | Surface P / R / AP | Underwater P / R / AP |
+| :---: | :---: | :---: | :---: |
+| `+3.8` | 100.0% | N/A *(0 pos)* | 1.000 / 1.000 / 1.0000 |
+| `+7.8` | 100.0% | N/A *(0 pos)* | 1.000 / 1.000 / 1.0000 |
+| `+16.7` | 90.9% | 0.877 / 0.820 / 0.9383 | 0.922 / 0.949 / 0.9710 |
+
+---
+
+## 7. Generated Plots
+
+### Live Training & Sim-to-Real Verification Dashboard
+![Live Training & Verification Dashboard](output/drl_live_training_verification.png)
+
+### Train vs. Validation Accuracy
+![Train vs. Validation Accuracy](output/drl_train_vs_val_accuracy.png)
+
+### 8-D Reward Components & Policy Dynamics
+![Reward Components Analysis](output/drl_reward_components_analysis.png)
+
+### Action Results & Decision Effect
+![Action Results & Decision Effect](output/drl_action_results_and_effect.png)
+
+### Precision-Recall Across SNR Levels (BELLHOP & Real Hydrophone)
+![BELLHOP Precision-Recall vs. SNR](output/drl_precision_recall_snr.png)
+![Real Hydrophone Precision-Recall vs. SNR](output/drl_real_precision_recall_snr.png)

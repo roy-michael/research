@@ -12,8 +12,7 @@ PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-# DEFAULT_RECORDINGS_DIR = r"D:\RoyStudies\Recordings"
-DEFAULT_RECORDINGS_DIR = r"C:\Users\Roy\Recordings"
+DEFAULT_RECORDINGS_DIR = r"D:\RoyStudies\Recordings"
 OUTPUT_PLOT_PATH = os.path.join(OUTPUT_DIR, "drl_real_datasets_results.png")
 OUTPUT_FAIRNESS_PLOT_PATH = os.path.join(OUTPUT_DIR, "drl_tib_fairness_reward_results.png")
 OUTPUT_FAIRNESS_HIST_PATH = os.path.join(OUTPUT_DIR, "drl_minute_tib_fairness_histograms.png")
@@ -22,11 +21,20 @@ OUTPUT_LIVE_DASHBOARD_PATH = os.path.join(OUTPUT_DIR, "drl_live_training_verific
 OUTPUT_PR_SNR_PLOT_PATH = os.path.join(OUTPUT_DIR, "drl_precision_recall_snr.png")
 OUTPUT_REAL_PR_SNR_PLOT_PATH = os.path.join(OUTPUT_DIR, "drl_real_precision_recall_snr.png")
 OUTPUT_TRAIN_VAL_ACC_PATH = os.path.join(OUTPUT_DIR, "drl_train_vs_val_accuracy.png")
+OUTPUT_TRANSFER_PLOT_PATH = os.path.join(OUTPUT_DIR, "drl_transfer_learning_results.png")
+OUTPUT_TRANSFER_PR_PATH = os.path.join(OUTPUT_DIR, "drl_transfer_precision_recall.png")
+OUTPUT_REWARD_COMPONENTS_PATH = os.path.join(OUTPUT_DIR, "drl_reward_components_analysis.png")
+OUTPUT_ACTION_EFFECT_PATH = os.path.join(OUTPUT_DIR, "drl_action_results_and_effect.png")
+OUTPUT_TRANSFER_REWARD_COMPONENTS_PATH = os.path.join(OUTPUT_DIR, "drl_transfer_reward_components.png")
+OUTPUT_TRANSFER_ACTION_EFFECT_PATH = os.path.join(OUTPUT_DIR, "drl_transfer_action_effect.png")
 FEATURE_CACHE_PATH = os.path.join(OUTPUT_DIR, "bellhop_2class_features_cache.pkl")
 REAL_FEATURE_CACHE_PATH = os.path.join(OUTPUT_DIR, "real_2class_features_cache.pkl")
+TRANSFER_CACHE_PATH = os.path.join(OUTPUT_DIR, "real_transfer_2class_cache.pkl")
 PPO_MODEL_PATH = os.path.join(OUTPUT_DIR, "ppo_model.pt")
 BEST_PPO_MODEL_PATH = os.path.join(OUTPUT_DIR, "ppo_best_val_model.pt")
 CPO_MODEL_PATH = os.path.join(OUTPUT_DIR, "cpo_model.pt")
+PPO_TRANSFER_MODEL_PATH = os.path.join(OUTPUT_DIR, "ppo_transfer_model.pt")
+CPO_TRANSFER_MODEL_PATH = os.path.join(OUTPUT_DIR, "cpo_transfer_model.pt")
 CROATIA_2026_NC_DIR = os.path.join(DEFAULT_RECORDINGS_DIR, "croatia_2026_nc")
 
 # 2-Class Classification Constants (Underwater Vessel vs. Surface Vessel)
@@ -57,6 +65,51 @@ BELLHOP_DATASET_CONFIGS: List[Dict[str, Any]] = [
         "theta_g": float(np.deg2rad(2.5)),
         "max_vz": 1.85,
         "fw_est": 0.22,
+    },
+]
+
+TRANSFER_DATASET_CONFIGS: List[Dict[str, Any]] = [
+    {
+        "name": "HearMyShip",
+        "rel_path": r"hear_my_ship\V1",
+        "recursive": True,
+        "train_eps": 60,
+        "test_eps": 20,
+        "default_class": CLASS_SURFACE,
+        "dataset_id": 0,
+        "f_low": 20.0,
+        "f_high": 1000.0,
+        "theta_g": float(np.deg2rad(4.0)),
+        "max_vz": 1.50,
+        "fw_est": 0.20,
+    },
+    {
+        "name": "ScooterClean",
+        "rel_path": r"scooter_clean",
+        "recursive": True,
+        "train_eps": 30,
+        "test_eps": 10,
+        "default_class": CLASS_UNDERWATER,
+        "dataset_id": 1,
+        "f_low": 300.0,
+        "f_high": 1600.0,
+        "theta_g": float(np.deg2rad(12.0)),
+        "max_vz": 0.35,
+        "fw_est": 0.15,
+    },
+    {
+        "name": "AUV",
+        "rel_path": r"AUVExp_1_26",
+        "recursive": True,
+        "train_eps": 30,
+        "test_eps": 10,
+        "default_class": CLASS_UNDERWATER,
+        "dataset_id": 2,
+        "f_low": 300.0,
+        "f_high": 1400.0,
+        "theta_g": float(np.deg2rad(14.0)),
+        "max_vz": 0.25,
+        "fw_est": 0.12,
     },
 ]
 
@@ -146,11 +199,47 @@ class DSPConfig:
 #   [0: mu_tib, 1: jain_tib, 2: delta_tib, 3: std_tib, 4: bw_mean, 8: snr_peak, 9: ped_bw_mean]
 STABLE_STATE_INDICES = (0, 1, 2, 3, 4, 8, 9)
 
-# Multi-objective 2-D vector reward components:
-#   [0: class, 1: tib_fair]
-REWARD_COMPONENT_NAMES = ("class", "tib_fair")
+# Multi-objective 8-D vector reward components based on all suitable state properties:
+#   [0: class, 1: mean_tib, 2: std_tib, 3: jain_tib, 4: delta_tib, 5: bw_regime, 6: pll_coherence, 7: spectral_tilt]
+REWARD_COMPONENT_NAMES = (
+    "class",
+    "mean_tib",
+    "std_tib",
+    "jain_tib",
+    "delta_tib",
+    "bw_regime",
+    "pll_coherence",
+    "spectral_tilt",
+)
 NUM_REWARD_COMPONENTS = len(REWARD_COMPONENT_NAMES)
-REWARD_WEIGHTS = (1.0, 0.45)
+REWARD_WEIGHTS = (1.0, 0.15, 0.15, 0.20, 0.20, 0.35, 0.25, 0.20)
+
+# Physics-informed regime parameters: (threshold, signed_scale)
+# Used by `rl.env._continuous_regime_score`:
+#   uw_affinity = tanh((feature_val - threshold) / signed_scale)
+#
+# Meaning of `signed_scale` (in the feature's own physical units):
+#   1. Sign (direction):
+#        - scale > 0: values ABOVE `threshold` favor Underwater Vessel (e.g., jain_tib, delta_tib, plv_r)
+#        - scale < 0: values BELOW `threshold` favor Underwater Vessel (e.g., bw_mean, std_tib, inst_freq_std)
+#   2. Magnitude |scale| (soft transition width around `threshold`):
+#        - At `feature_val = threshold`:            uw_affinity = 0.00 (neutral boundary)
+#        - At `|feature_val - threshold| = |scale|`: uw_affinity = +/-0.76 (strong regime signal)
+#        - At `|feature_val - threshold| = 2*|scale|`: uw_affinity = +/-0.96 (near saturation)
+#        Smaller |scale| gives a sharper cutoff; larger |scale| gives a wider, smoother ramp.
+PHYSICS_REGIME_PARAMS: Dict[str, tuple] = {
+    "mean_tib": (0.70, +0.15),
+    "std_tib": (0.06, -0.03),
+    "jain_tib": (0.94, +0.04),
+    "delta_tib": (-0.15, +0.10),
+    "bw_mean": (65.0, -25.0),
+    "pedestal_bw_mean": (90.0, -30.0),
+    "plv_r": (0.50, +0.20),
+    "inst_freq_std": (6.0, -3.0),
+    "masd": (0.008, -0.004),
+    "low_mid_ratio_db": (0.0, -6.0),
+    "spectral_tilt_min_snr_db": (6.0, 0.0),
+}
 
 
 @dataclass

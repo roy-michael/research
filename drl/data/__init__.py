@@ -9,6 +9,7 @@ from data.loader import (
     synthesize_vessel_audio,
     build_train_test_real_datasets,
     build_bellhop_train_test_datasets,
+    build_real_transfer_datasets,
 )
 
 __all__ = [
@@ -16,5 +17,6 @@ __all__ = [
     "synthesize_vessel_audio",
     "build_train_test_real_datasets",
     "build_bellhop_train_test_datasets",
+    "build_real_transfer_datasets",
 ]
 

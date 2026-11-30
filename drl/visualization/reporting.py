@@ -320,11 +320,10 @@ def plot_training_and_eval_results(
     axes[0, 0].legend()
     axes[0, 0].grid(alpha=0.3)
 
-    axes[0, 1].plot(ppo_hist["cost"], label="PIML-PPO Violations", color="royalblue", lw=2)
+    axes[0, 1].plot(ppo_hist["cost"], label="PIML-PPO Coherence Violations", color="royalblue", lw=2)
     if has_cpo:
         axes[0, 1].plot(cpo_hist["cost"], label="PIML-CPO Violations", color="darkorange", lw=2)
-    axes[0, 1].axhline(cost_limit, color="crimson", linestyle="--", label=f"Hard Constraint Limit ($d={cost_limit}$)")
-    axes[0, 1].set_title("Physical Constraint Violations ($C_t$) — TiB Scale Coherence", fontweight="bold")
+    axes[0, 1].set_title("Physical Coherence Violations ($C_t$) — Monitoring Metric", fontweight="bold")
     axes[0, 1].set_xlabel("Epoch")
     axes[0, 1].set_ylabel("Violation Frequency")
     axes[0, 1].legend()
@@ -419,6 +418,8 @@ def plot_minute_tib_fairness_diagnostics(
         "AUV": "#a855f7",
         "BELLHOP_Underwater": "#f77f00",
         "BELLHOP_Surface": "#00b4d8",
+        "ScooterClean": "#22c55e",
+        "HearMyShip": "#ec4899",
     }
 
     fig_h, axes_h = plt.subplots(1, 3, figsize=(15.5, 4.8))
@@ -610,4 +611,253 @@ def plot_train_vs_val_accuracy(
     plt.savefig(out_fig_path, dpi=300)
     plt.close(fig)
     print(f"[Saved] Train vs. Validation Accuracy Graph: {out_fig_path}")
+
+
+def print_detailed_training_and_action_stats(
+    train_eval: Dict[str, Any],
+    val_eval: Dict[str, Any],
+    test_eval: Dict[str, Any],
+    history: Dict[str, Any],
+    title_prefix: str = "DRL",
+) -> None:
+    """Prints detailed Train/Validation/Test action statistics, confusion counts, and reward breakdown."""
+    print("\n" + "=" * 110)
+    print(f"{title_prefix} — TRAIN / VALIDATION / TEST ACTION & REWARD STATISTICS")
+    print("=" * 110)
+    print(
+        f"{'Split':<12} | {'Acc (%)':>8} | {'Prec':>6} | {'Rec':>6} | {'F1':>6} | "
+        f"{'P(True)':>7} | {'Margin':>7} | {'Cost':>6} | {'Reward':>8} | {'TP/FP/TN/FN'}"
+    )
+    print("-" * 110)
+    for label, ev in (("Train", train_eval), ("Validation", val_eval), ("Test", test_eval)):
+        if not ev:
+            continue
+        act = ev.get("_action_stats", {})
+        cm = ev.get("_confusion", {})
+        cm_str = f"{cm.get('tp', 0)}/{cm.get('fp', 0)}/{cm.get('tn', 0)}/{cm.get('fn', 0)}"
+        print(
+            f"{label:<12} | {ev.get('_overall_acc', 0.0):7.2f}% | {act.get('precision', 0.0):6.3f} | "
+            f"{act.get('recall', 0.0):6.3f} | {act.get('f1', 0.0):6.3f} | "
+            f"{act.get('p_target_mean', 0.0):7.3f} | {act.get('action_margin_mean', 0.0):7.3f} | "
+            f"{act.get('cost', 0.0):6.3f} | {act.get('reward_mean', 0.0):+8.3f} | {cm_str}"
+        )
+    print("-" * 110)
+
+    tr_rc = train_eval.get("_reward_components", {})
+    va_rc = val_eval.get("_reward_components", {})
+    te_rc = test_eval.get("_reward_components", {})
+    r_names = list(tr_rc.keys() or te_rc.keys())
+    if r_names:
+        print(f"  {'Reward Component':<18} | {'Train Mean':>11} | {'Val Mean':>11} | {'Test Mean':>11}")
+        print("  " + "-" * 60)
+        for rn in r_names:
+            print(
+                f"  {rn:<18} | {tr_rc.get(rn, 0.0):+11.4f} | "
+                f"{va_rc.get(rn, 0.0):+11.4f} | {te_rc.get(rn, 0.0):+11.4f}"
+            )
+    if history.get("entropy"):
+        print(f"  Final Epoch Policy Entropy: {history['entropy'][-1]:.4f}")
+    print("=" * 110)
+
+
+def plot_reward_components_analysis(
+    history: Dict[str, Any],
+    train_eval: Dict[str, Any],
+    val_eval: Dict[str, Any],
+    test_eval: Dict[str, Any],
+    out_fig_path: str,
+    title_prefix: str = "DRL",
+) -> str:
+    """
+    Plots 4-panel reward component & policy confidence analysis across Train, Validation, and Test:
+      1. Training reward components over epochs
+      2. Validation reward components over epochs
+      3. Train vs. Validation vs. Test mean reward component comparison
+      4. Policy entropy & action confidence (P(true), action margin) over epochs
+    """
+    fig, axes = plt.subplots(2, 2, figsize=(15.5, 9.8))
+    tr_rc_hist = history.get("reward_components", {})
+    va_rc_hist = history.get("val_reward_components", {})
+    r_names = list(tr_rc_hist.keys() or train_eval.get("_reward_components", {}).keys())
+    cmap = plt.cm.tab10(np.linspace(0.0, 0.9, max(1, len(r_names))))
+
+    # Panel 1: Training reward components over epochs
+    for c, rn in zip(cmap, r_names):
+        vals = tr_rc_hist.get(rn, [])
+        if vals:
+            axes[0, 0].plot(np.arange(1, len(vals) + 1), vals, color=c, lw=1.9, label=rn)
+    axes[0, 0].axhline(0.0, color="gray", ls="--", lw=1.0, alpha=0.6)
+    axes[0, 0].set_title("Training Reward Components Over Epochs", fontweight="bold")
+    axes[0, 0].set_xlabel("Epoch")
+    axes[0, 0].set_ylabel("Mean Weighted Reward")
+    axes[0, 0].grid(alpha=0.3)
+    axes[0, 0].legend(loc="lower right", ncol=2, fontsize=8.0)
+
+    # Panel 2: Validation reward components over epochs
+    for c, rn in zip(cmap, r_names):
+        vals = va_rc_hist.get(rn, [])
+        if vals:
+            axes[0, 1].plot(np.arange(1, len(vals) + 1), vals, color=c, lw=1.9, label=rn)
+    axes[0, 1].axhline(0.0, color="gray", ls="--", lw=1.0, alpha=0.6)
+    axes[0, 1].set_title("Validation Reward Components Over Epochs", fontweight="bold")
+    axes[0, 1].set_xlabel("Epoch")
+    axes[0, 1].set_ylabel("Mean Weighted Reward")
+    axes[0, 1].grid(alpha=0.3)
+    axes[0, 1].legend(loc="lower right", ncol=2, fontsize=8.0)
+
+    # Panel 3: Train vs. Validation vs. Test mean reward component bars
+    x = np.arange(len(r_names))
+    w = 0.26
+    tr_means = [train_eval.get("_reward_components", {}).get(rn, 0.0) for rn in r_names]
+    va_means = [val_eval.get("_reward_components", {}).get(rn, 0.0) for rn in r_names]
+    te_means = [test_eval.get("_reward_components", {}).get(rn, 0.0) for rn in r_names]
+    axes[1, 0].bar(x - w, tr_means, w, label="Train", color="#2563eb", alpha=0.85)
+    axes[1, 0].bar(x, va_means, w, label="Validation", color="#f59e0b", alpha=0.85)
+    axes[1, 0].bar(x + w, te_means, w, label="Held-Out Test", color="#10b981", alpha=0.85)
+    axes[1, 0].axhline(0.0, color="gray", ls="--", lw=1.0)
+    axes[1, 0].set_xticks(x)
+    axes[1, 0].set_xticklabels(r_names, rotation=22, ha="right", fontsize=8.5)
+    axes[1, 0].set_title("Train vs. Validation vs. Test Reward Breakdown", fontweight="bold")
+    axes[1, 0].set_ylabel("Mean Weighted Component Reward")
+    axes[1, 0].grid(axis="y", alpha=0.3)
+    axes[1, 0].legend(fontsize=8.5)
+
+    # Panel 4: Policy entropy & action confidence / margin
+    ax4 = axes[1, 1]
+    if history.get("p_target_mean"):
+        ep = np.arange(1, len(history["p_target_mean"]) + 1)
+        ax4.plot(ep, history["p_target_mean"], color="#2563eb", lw=2.0, label="Train P(True Class)")
+    if history.get("val_p_target_mean"):
+        ep_v = np.arange(1, len(history["val_p_target_mean"]) + 1)
+        ax4.plot(ep_v, history["val_p_target_mean"], color="#10b981", lw=2.0, ls="--", label="Val P(True Class)")
+    ax4.set_ylim(0.0, 1.05)
+    ax4.set_xlabel("Epoch")
+    ax4.set_ylabel("Mean P(True Class)")
+    ax4.grid(alpha=0.3)
+
+    ax4_r = ax4.twinx()
+    if history.get("entropy"):
+        ep_e = np.arange(1, len(history["entropy"]) + 1)
+        ax4_r.plot(ep_e, history["entropy"], color="#dc2626", lw=1.7, ls=":", label="Policy Entropy")
+    if history.get("action_margin"):
+        ep_m = np.arange(1, len(history["action_margin"]) + 1)
+        ax4_r.plot(ep_m, history["action_margin"], color="#9333ea", lw=1.7, label="Train Action Margin")
+    ax4_r.set_ylabel("Entropy / Logit Margin")
+    ax4.set_title("Policy Entropy & Action Confidence Over Epochs", fontweight="bold")
+
+    lines1, labels1 = ax4.get_legend_handles_labels()
+    lines2, labels2 = ax4_r.get_legend_handles_labels()
+    ax4.legend(lines1 + lines2, labels1 + labels2, loc="center right", fontsize=8.0)
+
+    fig.suptitle(f"{title_prefix} — Reward Components & Policy Dynamics", fontsize=13.0, fontweight="bold", y=0.98)
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    plt.savefig(out_fig_path, dpi=300)
+    plt.close(fig)
+    print(f"[Saved] Reward Components Analysis Graph: {out_fig_path}")
+    return out_fig_path
+
+
+def plot_action_results_and_effect(
+    train_eval: Dict[str, Any],
+    val_eval: Dict[str, Any],
+    test_eval: Dict[str, Any],
+    out_fig_path: str,
+    title_prefix: str = "DRL",
+) -> str:
+    """
+    Plots 4-panel action results and decision effect across Train, Validation, and Test:
+      1. Held-Out Test Confusion Matrix (counts + row-normalized %)
+      2. Action Probability P(Surface) separation by true class
+      3. Action Margin |z_surf - z_uw| for Correct vs. Incorrect decisions
+      4. Train / Validation / Test Decision Quality & Violation Rate comparison
+    """
+    fig, axes = plt.subplots(2, 2, figsize=(15.0, 9.6))
+
+    # Panel 1: Held-Out Test Confusion Matrix
+    cm_dict = test_eval.get("_confusion", {"tn": 0, "fp": 0, "fn": 0, "tp": 0})
+    cm = np.array([[cm_dict["tn"], cm_dict["fp"]], [cm_dict["fn"], cm_dict["tp"]]], dtype=np.float64)
+    row_sums = np.maximum(cm.sum(axis=1, keepdims=True), 1.0)
+    cm_norm = cm / row_sums * 100.0
+    im = axes[0, 0].imshow(cm_norm, cmap="Blues", vmin=0, vmax=100)
+    axes[0, 0].set_xticks([0, 1])
+    axes[0, 0].set_yticks([0, 1])
+    axes[0, 0].set_xticklabels([f"Pred\n{CLASS_NAMES[0]}", f"Pred\n{CLASS_NAMES[1]}"])
+    axes[0, 0].set_yticklabels([f"True\n{CLASS_NAMES[0]}", f"True\n{CLASS_NAMES[1]}"])
+    for i in range(2):
+        for j in range(2):
+            txt_color = "white" if cm_norm[i, j] > 55 else "black"
+            axes[0, 0].text(
+                j, i, f"{int(cm[i, j])}\n({cm_norm[i, j]:.1f}%)",
+                ha="center", va="center", color=txt_color, fontsize=10.5, fontweight="bold"
+            )
+    axes[0, 0].set_title("Held-Out Test Confusion Matrix", fontweight="bold")
+    fig.colorbar(im, ax=axes[0, 0], fraction=0.046, pad=0.04)
+
+    # Panel 2: Action Probability P(Surface) distribution by true class
+    te_act = test_eval.get("_action_stats", {})
+    p_uw = np.asarray(te_act.get("p_surface_true_uw", []), dtype=np.float64)
+    p_sf = np.asarray(te_act.get("p_surface_true_surf", []), dtype=np.float64)
+    if len(p_uw) > 0:
+        axes[0, 1].hist(p_uw, bins=20, range=(0, 1), density=True, alpha=0.55, color="#f77f00",
+                        label=f"True {CLASS_NAMES[0]} (N={len(p_uw)})")
+    if len(p_sf) > 0:
+        axes[0, 1].hist(p_sf, bins=20, range=(0, 1), density=True, alpha=0.55, color="#00b4d8",
+                        label=f"True {CLASS_NAMES[1]} (N={len(p_sf)})")
+    axes[0, 1].axvline(0.5, color="crimson", ls="--", lw=1.4, label="Decision Threshold (0.5)")
+    axes[0, 1].set_title("Test Action Probability P(Surface Vessel) Separation", fontweight="bold")
+    axes[0, 1].set_xlabel("Predicted P(Surface Vessel)")
+    axes[0, 1].set_ylabel("Density")
+    axes[0, 1].grid(alpha=0.3)
+    axes[0, 1].legend(fontsize=8.5)
+
+    # Panel 3: Action Margin |z_surf - z_uw| for Correct vs. Wrong
+    m_ok = np.asarray(te_act.get("margins_correct", []), dtype=np.float64)
+    m_bad = np.asarray(te_act.get("margins_wrong", []), dtype=np.float64)
+    if len(m_ok) > 0:
+        axes[1, 0].hist(m_ok, bins=20, density=True, alpha=0.55, color="#10b981",
+                        label=f"Correct (mean={np.mean(m_ok):.2f}, N={len(m_ok)})")
+    if len(m_bad) > 0:
+        axes[1, 0].hist(m_bad, bins=20, density=True, alpha=0.55, color="#ef4444",
+                        label=f"Incorrect (mean={np.mean(m_bad):.2f}, N={len(m_bad)})")
+    axes[1, 0].set_title("Action Effect: Logit Margin |z_surf - z_uw| (Correct vs. Wrong)", fontweight="bold")
+    axes[1, 0].set_xlabel("Action Logit Margin")
+    axes[1, 0].set_ylabel("Density")
+    axes[1, 0].grid(alpha=0.3)
+    axes[1, 0].legend(fontsize=8.5)
+
+    # Panel 4: Train / Val / Test Decision Quality & Cost comparison
+    metric_names = ["Accuracy", "Precision", "Recall", "F1-Score", "P(True)", "Cost (Viol.)"]
+    x = np.arange(len(metric_names))
+    w = 0.26
+
+    def _extract_vec(ev_dict: Dict[str, Any]) -> list:
+        if not ev_dict:
+            return [0.0] * len(metric_names)
+        a = ev_dict.get("_action_stats", {})
+        return [
+            ev_dict.get("_overall_acc", 0.0) / 100.0,
+            a.get("precision", 0.0),
+            a.get("recall", 0.0),
+            a.get("f1", 0.0),
+            a.get("p_target_mean", 0.0),
+            a.get("cost", 0.0),
+        ]
+
+    axes[1, 1].bar(x - w, _extract_vec(train_eval), w, label="Train", color="#2563eb", alpha=0.85)
+    axes[1, 1].bar(x, _extract_vec(val_eval), w, label="Validation", color="#f59e0b", alpha=0.85)
+    axes[1, 1].bar(x + w, _extract_vec(test_eval), w, label="Held-Out Test", color="#10b981", alpha=0.85)
+    axes[1, 1].set_xticks(x)
+    axes[1, 1].set_xticklabels(metric_names, rotation=18, ha="right", fontsize=8.5)
+    axes[1, 1].set_ylim(0.0, 1.12)
+    axes[1, 1].set_title("Train / Validation / Test Action Quality Summary", fontweight="bold")
+    axes[1, 1].set_ylabel("Score / Rate (0.0 – 1.0)")
+    axes[1, 1].grid(axis="y", alpha=0.3)
+    axes[1, 1].legend(fontsize=8.5)
+
+    fig.suptitle(f"{title_prefix} — Action Results & Decision Effect", fontsize=13.0, fontweight="bold", y=0.98)
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    plt.savefig(out_fig_path, dpi=300)
+    plt.close(fig)
+    print(f"[Saved] Action Results & Effect Graph: {out_fig_path}")
+    return out_fig_path
 

@@ -11,10 +11,13 @@ from visualization.reporting import (
     print_feature_summary,
     print_evaluation_summary,
     print_snr_pr_summary,
+    print_detailed_training_and_action_stats,
     plot_training_and_eval_results,
     plot_minute_tib_fairness_diagnostics,
     plot_precision_recall_vs_snr,
     plot_train_vs_val_accuracy,
+    plot_reward_components_analysis,
+    plot_action_results_and_effect,
 )
 
 __all__ = [
@@ -22,9 +25,12 @@ __all__ = [
     "print_feature_summary",
     "print_evaluation_summary",
     "print_snr_pr_summary",
+    "print_detailed_training_and_action_stats",
     "plot_training_and_eval_results",
     "plot_minute_tib_fairness_diagnostics",
     "plot_precision_recall_vs_snr",
     "plot_train_vs_val_accuracy",
+    "plot_reward_components_analysis",
+    "plot_action_results_and_effect",
 ]
 

@@ -1,9 +1,10 @@
 """
 Gymnasium Reinforcement Learning environment (`drl.rl.env.AcousticPIMLEnv`) with
-physics-informed Multiscale TiB & Jain's Fairness rewards and Constrained Policy Optimization (CPO) costs.
+decoupled physics-informed rewards (Multiscale TiB, Jain's Fairness, Narrowband Regime,
+PLL Coherence) and Constrained Policy Optimization (CPO) costs.
 """
 
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Callable, Optional, Tuple, Sequence
 import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
@@ -14,21 +15,132 @@ from config import (
     CLASS_NAMES,
     NUM_CLASSES,
     STABLE_STATE_INDICES,
+    REWARD_COMPONENT_NAMES,
+    REWARD_WEIGHTS,
+    PHYSICS_REGIME_PARAMS,
 )
+from rl.types import StateContext, ActionDecision, StepOutcome, StepStats
+
+
+ActionFn = Callable[[np.ndarray, StateContext], ActionDecision]
+StateActionHook = Callable[[ActionDecision, StateContext], ActionDecision]
+RewardFn = Callable[[ActionDecision, StateContext, Sequence[float]], Tuple[np.ndarray, Dict[str, float]]]
+
+
+def _continuous_regime_score(
+    pred_class: int,
+    feature_val: float,
+    threshold: float,
+    scale: float,
+) -> float:
+    """
+    Computes a smooth, continuous physical-consistency reward in [-1, 1] via:
+      `uw_affinity = tanh((feature_val - threshold) / scale)`
+    - Sign of `scale`: `+` means values > threshold favor Underwater; `-` means values < threshold favor Underwater.
+    - Magnitude `|scale|`: transition width in physical units (`±1 * |scale|` -> ±0.76, `±2 * |scale|` -> ±0.96).
+    """
+    uw_affinity = float(np.tanh((feature_val - threshold) / scale))
+    return uw_affinity if pred_class == CLASS_UNDERWATER else -uw_affinity
+
+
+def compute_state_reward_vector(
+    action_out: ActionDecision,
+    state_context: StateContext,
+    reward_weights: Sequence[float] = REWARD_WEIGHTS,
+    regime_params: Dict[str, tuple] = PHYSICS_REGIME_PARAMS,
+) -> Tuple[np.ndarray, Dict[str, float]]:
+    """
+    Computes the 8-D multi-objective vector reward using `PHYSICS_REGIME_PARAMS`:
+      - [0] `class`:         Supervised classification accuracy + logit margin (label-dependent)
+      - [1] `mean_tib`:      Continuous multiscale mean TiB affinity (label-independent)
+      - [2] `std_tib`:       Continuous multiscale TiB dispersion affinity (label-independent)
+      - [3] `jain_tib`:      Continuous Jain's scale-uniformity fairness affinity (label-independent)
+      - [4] `delta_tib`:     Continuous TiB scale drift affinity (label-independent)
+      - [5] `bw_regime`:     Continuous narrowband vs. broadband regime affinity (label-independent)
+      - [6] `pll_coherence`: Continuous Digital PLL phase-lock & envelope affinity (label-independent)
+      - [7] `spectral_tilt`: Continuous low-to-mid spectral tilt affinity (label-independent)
+    """
+    step_data = state_context.step_data
+    meta = state_context.meta
+
+    class_logits = action_out.class_logits
+    pred_class = int(action_out.pred_class)
+    target_class = int(meta["target_class"])
+    is_correct = int(pred_class == target_class)
+
+    # 0. Classification accuracy & logit margin (the ONLY head tied to ground-truth labels)
+    margin = float(class_logits[target_class] - class_logits[1 - target_class])
+    r_class = (1.0 if is_correct else -1.0) + 0.5 * float(np.tanh(margin))
+
+    # 1-4. Continuous Multiscale TiB Fairness & Scale-Drift components
+    r_mean_tib = _continuous_regime_score(pred_class, float(step_data["minute_mean_tib"]), *regime_params["mean_tib"])
+    r_std_tib = _continuous_regime_score(pred_class, float(step_data["minute_std_tib"]), *regime_params["std_tib"])
+    r_jain_tib = _continuous_regime_score(pred_class, float(step_data["minute_fair_tib"]), *regime_params["jain_tib"])
+    r_delta_tib = _continuous_regime_score(pred_class, float(step_data["minute_delta_tib"]), *regime_params["delta_tib"])
+
+    # 5. Narrowband vs. Broadband regime (watershed & pedestal bandwidth)
+    bw_mean = float(step_data["bw_mean"])
+    ped_bw_mean = float(step_data.get("pedestal_bw_mean", bw_mean))
+    r_bw_main = _continuous_regime_score(pred_class, bw_mean, *regime_params["bw_mean"])
+    r_bw_ped = _continuous_regime_score(pred_class, ped_bw_mean, *regime_params["pedestal_bw_mean"])
+    r_bw_regime = 0.5 * (r_bw_main + r_bw_ped)
+
+    # 6. Digital PLL phase-lock & Hilbert envelope coherence
+    r_plv = _continuous_regime_score(pred_class, float(step_data["plv_r"]), *regime_params["plv_r"])
+    r_freq = _continuous_regime_score(pred_class, float(step_data["inst_freq_std"]), *regime_params["inst_freq_std"])
+    r_masd = _continuous_regime_score(pred_class, float(step_data.get("masd", 0.0)), *regime_params["masd"])
+    r_pll_coherence = (r_plv + r_freq + r_masd) / 3.0
+
+    # 7. Low-to-mid spectral tilt (gated by SNR so background noise floor does not dominate)
+    snr_peak = float(step_data.get("snr_peak", 10.0))
+    min_snr_db = float(regime_params["spectral_tilt_min_snr_db"][0])
+    if snr_peak >= min_snr_db:
+        r_spectral_tilt = _continuous_regime_score(
+            pred_class, float(step_data.get("low_mid_ratio_db", 0.0)), *regime_params["low_mid_ratio_db"]
+        )
+    else:
+        r_spectral_tilt = 0.0
+
+    raw_values = (
+        r_class,
+        r_mean_tib,
+        r_std_tib,
+        r_jain_tib,
+        r_delta_tib,
+        r_bw_regime,
+        r_pll_coherence,
+        r_spectral_tilt,
+    )
+    weights = [float(w) for w in reward_weights[:len(REWARD_COMPONENT_NAMES)]]
+    weighted_vec = np.array([w * r for w, r in zip(weights, raw_values)], dtype=np.float32)
+    component_rewards = {
+        name: float(w * r) for name, w, r in zip(REWARD_COMPONENT_NAMES, weights, raw_values)
+    }
+    return weighted_vec, component_rewards
+
+
+def default_action_fn(action: np.ndarray, state_context: StateContext) -> ActionDecision:
+    """
+    Default function-based action decoder mapping raw agent logits to `ActionDecision`.
+    """
+    class_logits = np.clip(np.asarray(action[:NUM_CLASSES], dtype=np.float32), -5.0, 5.0)
+    shift_logits = class_logits - np.max(class_logits)
+    exp_l = np.exp(shift_logits)
+    probs = exp_l / (np.sum(exp_l) + 1e-8)
+    pred_class = int(np.argmax(class_logits))
+    return ActionDecision(
+        class_logits=class_logits,
+        probs=probs,
+        pred_class=pred_class,
+    )
 
 
 class AcousticPIMLEnv(gym.Env):
     r"""
-    Gymnasium RL Environment operating on pre-extracted DSP, Multiscale TiB Scale-Uniformity Fairness,
-    and Net SNR feature vectors s_t for 2-Class acoustic classification:
-      - Class 0: Underwater Vessel (narrow motor harmonic, phase locked, scale invariant TiB)
-      - Class 1: Surface Vessel (cavitation, multipath spreading, negative TiB drift)
-
-    Observation Space (default 6-D stable subset):
-      [mu_tib, jain_tib, delta_tib, std_tib, bw_norm, snr_norm]
-
-    Action Space (2-D):
-      [logit_underwater, logit_surface]
+    Gymnasium RL Environment operating as a pure 2-Class Classifier (assuming upstream detection)
+    on pre-extracted DSP, Multiscale TiB Scale-Uniformity Fairness, and Net SNR feature vectors:
+      - Class 0: Underwater Vessel (narrowband motor harmonic, phase locked, scale-invariant TiB)
+      - Class 1: Surface Vessel (broadband cavitation, multipath spreading, negative TiB drift)
     """
 
     def __init__(
@@ -37,15 +149,38 @@ class AcousticPIMLEnv(gym.Env):
         balanced_sampling: bool = True,
         reward_mode: str = "tib_fairness",
         state_indices=None,
+        action_fn: Optional[ActionFn] = None,
+        state_action_hooks: Optional[List[StateActionHook]] = None,
+        reward_fn: Optional[RewardFn] = None,
+        reward_weights: Sequence[float] = REWARD_WEIGHTS,
+        filter_noise_only: bool = True,
+        min_signal_snr_db: float = -10.0,
     ):
         super().__init__()
-        self.dataset = dataset
         self.balanced_sampling = balanced_sampling
         self.reward_mode = reward_mode
         self.state_indices = list(STABLE_STATE_INDICES if state_indices is None else state_indices)
+        self.action_fn: ActionFn = action_fn if action_fn is not None else default_action_fn
+        self.state_action_hooks: List[StateActionHook] = list(state_action_hooks) if state_action_hooks else []
+        self.reward_fn: RewardFn = reward_fn if reward_fn is not None else compute_state_reward_vector
+        self.reward_weights: Tuple[float, ...] = tuple(float(w) for w in reward_weights)
+
+        # Enforce Classifier-only assumption by filtering out pure ambient noise / undetected recordings
+        if filter_noise_only:
+            filtered = []
+            for rec in dataset:
+                meta = rec.get("metadata", {})
+                if meta.get("is_noise_only", False):
+                    continue
+                rec_snr = float(meta.get("snr_band_db", meta.get("snr_peak", 10.0)))
+                if rec_snr >= min_signal_snr_db:
+                    filtered.append(rec)
+            self.dataset = filtered if filtered else dataset
+        else:
+            self.dataset = dataset
 
         self.class_indices = {
-            c: [i for i, d in enumerate(dataset) if d["metadata"]["target_class"] == c]
+            c: [i for i, d in enumerate(self.dataset) if d["metadata"]["target_class"] == c]
             for c in range(NUM_CLASSES)
         }
         self.available_classes = [c for c, idxs in self.class_indices.items() if len(idxs) > 0]
@@ -59,7 +194,7 @@ class AcousticPIMLEnv(gym.Env):
             high=np.array([5.0, 5.0], dtype=np.float32),
         )
 
-        # Observation: continuous physical features (default 6-D stable subset)
+        # Observation: continuous physical features (default 7-D stable subset)
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(len(self.state_indices),), dtype=np.float32
         )
@@ -81,91 +216,116 @@ class AcousticPIMLEnv(gym.Env):
         self.step_idx = 0
         return self._select_state(self.current_rec["steps"][0]["s_t"]), {}
 
-    def step(self, action):
+    def register_action_hook(self, hook: StateActionHook) -> None:
+        """Registers a state-dependent hook `(ActionDecision, StateContext) -> ActionDecision`."""
+        self.state_action_hooks.append(hook)
+
+    def _build_state_context(self) -> StateContext:
+        """Collects the current step's functional `StateContext`."""
         step_data = self.current_rec["steps"][self.step_idx]
         meta = self.current_rec["metadata"]
-        s_t = step_data["s_t"]
+        raw_s_t = step_data["s_t"]
+        return StateContext(
+            state=self._select_state(raw_s_t),
+            raw_s_t=raw_s_t,
+            step_data=step_data,
+            meta=meta,
+        )
 
-        class_logits = np.clip(np.array(action[:NUM_CLASSES], dtype=np.float32), -5.0, 5.0)
-        pred_class = int(np.argmax(class_logits))
+    def _process_agent_input(
+        self,
+        action: np.ndarray,
+        state_context: StateContext,
+    ) -> ActionDecision:
+        """Input stage: decodes raw agent action via `action_fn` and applies state-based hooks."""
+        action_out = self.action_fn(action, state_context)
+        for hook in self.state_action_hooks:
+            action_out = hook(action_out, state_context)
+        return action_out
+
+    def _compute_step_outcome(
+        self,
+        action_out: ActionDecision,
+        state_context: StateContext,
+    ) -> StepOutcome:
+        """Computes the functional RL `StepOutcome` (vector reward, physical constraint cost, correctness)."""
+        step_data = state_context.step_data
+        meta = state_context.meta
+
+        probs = action_out.probs
+        pred_class = int(action_out.pred_class)
         target_class = int(meta["target_class"])
         is_correct = int(pred_class == target_class)
-
-        # Softmax probabilities over the 2 classes
-        shift_logits = class_logits - np.max(class_logits)
-        exp_l = np.exp(shift_logits)
-        probs = exp_l / (np.sum(exp_l) + 1e-8)
         p_target = float(probs[target_class])
 
-        plv_r = float(step_data["plv_r"])
-        sigma_f_hz = float(step_data["inst_freq_std"])
-        bw_sliding_hz = float(step_data["bw_mean"])
-        tib_val = float(step_data["tib"])
+        reward_vec, component_rewards = self.reward_fn(action_out, state_context, self.reward_weights)
 
-        mu_tib = float(step_data["minute_mean_tib"])
-        sigma_tib = float(step_data["minute_std_tib"])
+        bw_sliding_hz = float(step_data["bw_mean"])
         jain_tib = float(step_data["minute_fair_tib"])
         delta_tib = float(step_data["minute_delta_tib"])
-        snr_peak_db = float(step_data.get("snr_peak", 10.0))
-
-        # Simple 2-class accuracy + logit margin reward
-        margin = float(class_logits[target_class] - class_logits[1 - target_class])
-        class_reward = (1.0 if is_correct else -1.0) + 0.5 * float(np.tanh(margin))
-
-        # Simple TiB fairness & scale-drift consistency reward
-        uw_phys_ok = (jain_tib >= 0.94) and (delta_tib > -0.15)
-        r_tib_fair = 1.0 if ((pred_class == CLASS_UNDERWATER) == uw_phys_ok) else -0.5
-
-        fairness_regime_reward = r_tib_fair
-
-        # 2-D Vector Reward: [class, tib_fair]
-        reward_vec = np.array(
-            [class_reward, r_tib_fair],
-            dtype=np.float32,
-        )
-        reward_scalar = float(np.sum(reward_vec))
-
         coherence_violation = 1.0 if (
             (pred_class == CLASS_SURFACE and bw_sliding_hz < 25.0 and delta_tib > -0.05 and jain_tib >= 0.98)
             or (pred_class == CLASS_UNDERWATER and bw_sliding_hz > 80.0 and delta_tib < -0.30)
         ) else 0.0
 
-        cost = float(coherence_violation)
+        return StepOutcome(
+            reward_vec=reward_vec,
+            cost=float(coherence_violation),
+            target_class=target_class,
+            is_correct=is_correct,
+            p_target=p_target,
+            component_rewards=component_rewards,
+        )
 
+    def _advance_step(self) -> Tuple[np.ndarray, bool]:
+        """Advances episode index and returns `(next_state, terminated)`."""
         self.step_idx += 1
         terminated = self.step_idx >= len(self.current_rec["steps"])
         next_state = (
             self._select_state(self.current_rec["steps"][self.step_idx]["s_t"])
             if not terminated else np.zeros(len(self.state_indices), dtype=np.float32)
         )
+        return next_state, terminated
 
-        info = {
-            "cost": cost,
-            "reward_vec": reward_vec,
-            "reward_scalar": reward_scalar,
-            "correct": is_correct,
-            "pred_class": pred_class,
-            "target_class": target_class,
-            "pred_class_name": CLASS_NAMES[pred_class],
-            "target_class_name": meta["target_class_name"],
-            "p_target": p_target,
-            "probs": probs,
-            "dataset_name": meta["dataset_name"],
-            "bw_action_hz": bw_sliding_hz,
-            "target_bw_hz": bw_sliding_hz,
-            "bw_fit_reward": 0.0,
-            "fairness_regime_reward": fairness_regime_reward,
-            "r_tib_fair": r_tib_fair,
-            "class_reward": class_reward,
-            "plv_r": plv_r,
-            "tib": tib_val,
-            "minute_mean_tib": mu_tib,
-            "minute_std_tib": sigma_tib,
-            "minute_fair_tib": jain_tib,
-            "minute_delta_tib": delta_tib,
-            "snr_peak": snr_peak_db,
-            "snr_band_db": float(meta.get("snr_band_db", step_data.get("snr_band_db", snr_peak_db))),
-            "freq_verif_err": float(step_data["freq_verif_err"]),
-        }
-        return next_state, reward_vec, terminated, False, info
+    def _build_step_stats(
+        self,
+        action_out: ActionDecision,
+        state_context: StateContext,
+        outcome: StepOutcome,
+    ) -> StepStats:
+        """Output stage: builds `StepStats` observability metrics separate from `StepOutcome`."""
+        step_data = state_context.step_data
+        meta = state_context.meta
+        pred_class = int(action_out.pred_class)
+        bw_sliding_hz = float(step_data["bw_mean"])
+        snr_peak_db = float(step_data.get("snr_peak", 10.0))
 
+        return StepStats(
+            dataset_name=meta["dataset_name"],
+            pred_class_name=CLASS_NAMES[pred_class],
+            target_class_name=meta["target_class_name"],
+            bw_action_hz=float(action_out.extras.get("bw_action_hz", bw_sliding_hz)),
+            target_bw_hz=bw_sliding_hz,
+            bw_regime_reward=outcome.component_rewards.get("bw_regime", 0.0),
+            fairness_regime_reward=sum(
+                outcome.component_rewards.get(k, 0.0)
+                for k in ("mean_tib", "std_tib", "jain_tib", "delta_tib")
+            ),
+            plv_r=float(step_data["plv_r"]),
+            tib=float(step_data["tib"]),
+            minute_mean_tib=float(step_data["minute_mean_tib"]),
+            minute_std_tib=float(step_data["minute_std_tib"]),
+            minute_fair_tib=float(step_data["minute_fair_tib"]),
+            minute_delta_tib=float(step_data["minute_delta_tib"]),
+            snr_peak=snr_peak_db,
+            snr_band_db=float(meta.get("snr_band_db", step_data.get("snr_band_db", snr_peak_db))),
+            freq_verif_err=float(step_data["freq_verif_err"]),
+        )
+
+    def step(self, action):
+        state_context = self._build_state_context()
+        action_out = self._process_agent_input(action, state_context)
+        outcome = self._compute_step_outcome(action_out, state_context)
+        next_state, terminated = self._advance_step()
+        stats = self._build_step_stats(action_out, state_context, outcome)
+        return next_state, outcome.reward_vec, terminated, False, stats.to_info_dict(action_out, outcome)
