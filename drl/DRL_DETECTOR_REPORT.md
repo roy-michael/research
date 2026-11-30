@@ -118,6 +118,10 @@ Defined in `compute_state_reward_vector` (`drl/rl/env.py`) using `PHYSICS_REGIME
 
 ### 5.1 Classification Head ($k = 0$, label-dependent)
 $$r_{\text{class}} = \mathbb{I}[\hat{y} = y] - \mathbb{I}[\hat{y} \neq y] + 0.5\tanh(z_y - z_{1-y})$$
+- **Meaning of the `tanh` term**: `margin` $= z_y - z_{1-y}$ is the logit separation between the ground-truth class $y$ and the competing class $1 - y$. Adding $0.5\tanh(\text{margin}) \in [-0.5, +0.5]$ provides smooth, bounded confidence shaping on top of the discrete $\pm 1.0$ accuracy signal:
+  - Confident correct predictions ($\text{margin} \gg 0$) earn up to $+1.5$, while borderline correct predictions ($\text{margin} \approx 0$) earn $+1.0$.
+  - Overconfident wrong predictions ($\text{margin} \ll 0$) are penalized down to $-1.5$, while borderline mistakes receive $-1.0$.
+  - $\tanh$ saturates extreme logit differences so reward magnitudes remain bounded and training stays stable.
 
 ### 5.2 Continuous Physical Consistency Heads ($k = 1,\dots,7$, label-independent)
 For each acoustic feature $x$ with physics-informed `(threshold, signed_scale)` $= (\tau, s)$:
@@ -125,16 +129,16 @@ $$\text{uw\_affinity}(x; \tau, s) = \tanh\!\left(\frac{x - \tau}{s}\right), \qqu
 - **Sign of $s$**: $s > 0$ means values **above** $\tau$ favor Underwater; $s < 0$ means values **below** $\tau$ favor Underwater.
 - **Magnitude $|s|$**: Transition width in physical units ($|x - \tau| = |s| \implies \pm 0.76$; $|x - \tau| = 2|s| \implies \pm 0.96$).
 
-| Index | Component | Weight $w_k$ | Feature(s) | $(\tau, s)$ Parameters |
-| :---: | :--- | :---: | :--- | :--- |
-| `0` | `class` | `1.00` | Logits $z_0, z_1$, label $y$ | Accuracy $\pm 1.0 + 0.5\tanh(z_y - z_{1-y})$ |
-| `1` | `mean_tib` | `0.15` | `minute_mean_tib` ($\mu_{\mathrm{TiB}}$) | `(0.70, +0.15)` |
-| `2` | `std_tib` | `0.15` | `minute_std_tib` ($\sigma_{\mathrm{TiB}}$) | `(0.06, -0.03)` |
-| `3` | `jain_tib` | `0.20` | `minute_fair_tib` ($J_{\mathrm{TiB}}$) | `(0.94, +0.04)` |
-| `4` | `delta_tib` | `0.20` | `minute_delta_tib` ($\Delta\mathrm{TiB}$) | `(-0.15, +0.10)` |
-| `5` | `bw_regime` | `0.35` | `bw_mean`, `pedestal_bw_mean` | `0.5 * [score(65.0, -25.0) + score(90.0, -30.0)]` |
-| `6` | `pll_coherence` | `0.25` | `plv_r`, `inst_freq_std`, `masd` | Mean of `(0.50, +0.20)`, `(6.0, -3.0)`, `(0.008, -0.004)` |
-| `7` | `spectral_tilt` | `0.20` | `low_mid_ratio_db` (if `snr_peak >= 6 dB`) | `(0.0, -6.0)`, else `0.0` |
+| Index | Component | Weight $w_k$ | Feature(s) | $(\tau, s)$ Parameters | Purpose / Physical Role |
+| :---: | :--- | :---: | :--- | :--- | :--- |
+| `0` | `class` | `1.00` | Logits $z_0, z_1$, label $y$ | Accuracy $\pm 1.0 + 0.5\tanh(z_y - z_{1-y})$ | Ground-truth supervision: enforces correct class prediction with bounded logit-margin confidence shaping. |
+| `1` | `mean_tib` | `0.15` | `minute_mean_tib` ($\mu_{\mathrm{TiB}}$) | `(0.70, +0.15)` | Rewards sustained Time-in-Band ($\mu_{\mathrm{TiB}} > 0.70$) for Underwater predictions, capturing persistent tonal presence. |
+| `2` | `std_tib` | `0.15` | `minute_std_tib` ($\sigma_{\mathrm{TiB}}$) | `(0.06, -0.03)` | Rewards low TiB variability ($\sigma_{\mathrm{TiB}} < 0.06$) for Underwater predictions, favoring temporally steady signals over fluctuating surface noise. |
+| `3` | `jain_tib` | `0.20` | `minute_fair_tib` ($J_{\mathrm{TiB}}$) | `(0.94, +0.04)` | Rewards high Jain fairness ($J_{\mathrm{TiB}} > 0.94$) for Underwater predictions, ensuring uniform presence across sub-windows of the minute. |
+| `4` | `delta_tib` | `0.20` | `minute_delta_tib` ($\Delta\mathrm{TiB}$) | `(-0.15, +0.10)` | Penalizes sharp TiB drops ($\Delta\mathrm{TiB} < -0.15$) on Underwater predictions, separating steady sub-surface tonals from transient bursts. |
+| `5` | `bw_regime` | `0.35` | `bw_mean`, `pedestal_bw_mean` | `0.5 * [score(65.0, -25.0) + score(90.0, -30.0)]` | Rewards narrower `-3 dB` and pedestal bandwidths (`< 65 Hz`, `< 90 Hz`) for Underwater predictions, distinguishing narrowband tonals from broadband surface cavitation. |
+| `6` | `pll_coherence` | `0.25` | `plv_r`, `inst_freq_std`, `masd` | Mean of `(0.50, +0.20)`, `(6.0, -3.0)`, `(0.008, -0.004)` | Rewards phase-locked coherence (`plv_r > 0.50`) and low frequency/spectral jitter (`inst_freq_std < 6.0`, `masd < 0.008`) for Underwater predictions. |
+| `7` | `spectral_tilt` | `0.20` | `low_mid_ratio_db` (if `snr_peak >= 6 dB`) | `(0.0, -6.0)`, else `0.0` | Rewards non-low-mid-dominated spectral balance (`low_mid_ratio_db < 0 dB`) for Underwater predictions when `snr_peak >= 6 dB`; neutral (`0.0`) at low SNR. |
 
 ### 5.3 Diagnostic Cost Metric (`cost`)
 `cost` $\in \{0.0, 1.0\}$ is logged as an observability metric (not used in PPO gradients) when a prediction strongly contradicts segment physics:
