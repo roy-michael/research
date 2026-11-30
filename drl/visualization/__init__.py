@@ -14,6 +14,7 @@ from visualization.reporting import (
     plot_training_and_eval_results,
     plot_minute_tib_fairness_diagnostics,
     plot_precision_recall_vs_snr,
+    plot_train_vs_val_accuracy,
 )
 
 __all__ = [
@@ -24,5 +25,6 @@ __all__ = [
     "plot_training_and_eval_results",
     "plot_minute_tib_fairness_diagnostics",
     "plot_precision_recall_vs_snr",
+    "plot_train_vs_val_accuracy",
 ]
 

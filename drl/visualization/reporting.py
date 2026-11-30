@@ -56,7 +56,7 @@ def print_feature_summary(
         f_dom_m = np.mean([s["f_dom"] for s in all_steps])
         bw_m = np.mean([s["bw_measured"] for s in all_steps])
         plv_m = np.mean([s["plv_r"] for s in all_steps])
-        snr_m = np.mean([d["metadata"].get("snr_peak", 10.0) for d in all_recs])
+        snr_m = np.mean([d["metadata"].get("snr_band_db", d["metadata"].get("snr_peak", 10.0)) for d in all_recs])
 
         # Physical class counts
         classes_present = [d["metadata"]["target_class_name"] for d in all_recs]
@@ -94,116 +94,193 @@ def print_evaluation_summary(
         f"{'Test Cost':<10} | {'Test Reward':<11} | {'Fairness R_f':<12} | {'BW Gate':<10} | {'Target BW':<10}"
     )
     print("-" * 122)
+    has_cpo = bool(cpo_test_eval)
     for cfg in dataset_configs:
         ds_name = cfg["name"]
-        if ds_name not in ppo_test_eval or ds_name not in cpo_test_eval:
+        if ds_name not in ppo_test_eval or (has_cpo and ds_name not in cpo_test_eval):
             continue
-        p_tr, p_te = ppo_train_eval[ds_name], ppo_test_eval[ds_name]
-        c_tr, c_te = cpo_train_eval[ds_name], cpo_test_eval[ds_name]
+        p_te = ppo_test_eval[ds_name]
+        p_tr_acc = f"{ppo_train_eval[ds_name]['accuracy']:9.1f}%" if ds_name in ppo_train_eval else "      N/A "
         print(
-            f"{ds_name:<12} | {'PIML-PPO':<8} | {p_tr['accuracy']:9.1f}% | {p_te['accuracy']:9.1f}% | "
+            f"{ds_name:<12} | {'PIML-PPO':<8} | {p_tr_acc} | {p_te['accuracy']:9.1f}% | "
             f"{p_te['cost']:10.3f} | {p_te['reward']:+11.3f} | {p_te['fairness_regime_reward']:+12.3f} | "
             f"{p_te['bw_gate_hz']:7.1f} Hz | {p_te['target_bw_hz']:7.1f} Hz"
         )
-        print(
-            f"{ds_name:<12} | {'PIML-CPO':<8} | {c_tr['accuracy']:9.1f}% | {c_te['accuracy']:9.1f}% | "
-            f"{c_te['cost']:10.3f} | {c_te['reward']:+11.3f} | {c_te['fairness_regime_reward']:+12.3f} | "
-            f"{c_te['bw_gate_hz']:7.1f} Hz | {c_te['target_bw_hz']:7.1f} Hz"
-        )
+        if has_cpo:
+            c_te = cpo_test_eval[ds_name]
+            c_tr_acc = f"{cpo_train_eval[ds_name]['accuracy']:9.1f}%" if ds_name in cpo_train_eval else "      N/A "
+            print(
+                f"{ds_name:<12} | {'PIML-CPO':<8} | {c_tr_acc} | {c_te['accuracy']:9.1f}% | "
+                f"{c_te['cost']:10.3f} | {c_te['reward']:+11.3f} | {c_te['fairness_regime_reward']:+12.3f} | "
+                f"{c_te['bw_gate_hz']:7.1f} Hz | {c_te['target_bw_hz']:7.1f} Hz"
+            )
         print("-" * 122)
 
     # 2-Class aggregate verification accuracy
-    if "_classes" in ppo_test_eval and "_classes" in cpo_test_eval:
+    if "_classes" in ppo_test_eval:
         print("  HELD-OUT 2-CLASS CLASSIFICATION ACCURACY BREAKDOWN:")
         for cls_name in CLASS_NAMES:
             p_cls = ppo_test_eval["_classes"].get(cls_name, 0.0)
-            c_cls = cpo_test_eval["_classes"].get(cls_name, 0.0)
-            print(f"    • {cls_name:<20}: PIML-PPO = {p_cls:5.1f}% | PIML-CPO = {c_cls:5.1f}%")
+            if has_cpo and "_classes" in cpo_test_eval:
+                c_cls = cpo_test_eval["_classes"].get(cls_name, 0.0)
+                print(f"    • {cls_name:<20}: PIML-PPO = {p_cls:5.1f}% | PIML-CPO = {c_cls:5.1f}%")
+            else:
+                print(f"    • {cls_name:<20}: PIML-PPO = {p_cls:5.1f}%")
         print("=" * 122)
 
 
 def print_snr_pr_summary(
     ppo_pr_by_snr: Dict[float, Dict[str, Any]],
     cpo_pr_by_snr: Dict[float, Dict[str, Any]],
+    title_prefix: str = "2-CLASS BELLHOP HELD-OUT",
+    ppo_overall: Dict[str, Any] = None,
 ) -> None:
-    """Prints Precision, Recall, F1, Accuracy, and Average Precision (AP) across all evaluated SNR levels."""
-    print("\n" + "=" * 102)
-    print("2-CLASS BELLHOP HELD-OUT PRECISION-RECALL EVALUATION ACROSS SNR LEVELS (Surface vs. Underwater)")
-    print("=" * 102)
+    """Prints Precision, Recall, F1, Accuracy, and Average Precision (AP) for both classes across SNR levels."""
+    has_cpo = bool(cpo_pr_by_snr)
+    print("\n" + "=" * 124)
+    print(f"{title_prefix} PRECISION-RECALL EVALUATION ACROSS SNR LEVELS (Surface & Underwater)")
+    print("=" * 124)
     print(
-        f"{'SNR (dB)':>8} | {'Policy':<8} | {'Accuracy':>8} | {'Precision':>9} | "
-        f"{'Recall':>8} | {'F1-Score':>8} | {'AP (AUC-PR)':>11}"
+        f"{'SNR (dB)':>8} | {'Policy':<8} | {'Acc':>6} | "
+        f"{'Surf P/R/AP':>21} | {'UW P/R/AP':>21}"
     )
-    print("-" * 102)
+    print("-" * 124)
     for snr_db in sorted(ppo_pr_by_snr.keys()):
-        p = ppo_pr_by_snr[snr_db]
-        c = cpo_pr_by_snr[snr_db]
-        print(
-            f"{snr_db:>+8.1f} | {'PIML-PPO':<8} | {p['accuracy']:7.1f}% | {p['precision']:9.3f} | "
-            f"{p['recall']:8.3f} | {p['f1']:8.3f} | {p['average_precision']:11.4f}"
-        )
-        print(
-            f"{snr_db:>+8.1f} | {'PIML-CPO':<8} | {c['accuracy']:7.1f}% | {c['precision']:9.3f} | "
-            f"{c['recall']:8.3f} | {c['f1']:8.3f} | {c['average_precision']:11.4f}"
-        )
-        print("-" * 102)
+        pairs = [("PIML-PPO", ppo_pr_by_snr[snr_db])]
+        if has_cpo and snr_db in cpo_pr_by_snr:
+            pairs.append(("PIML-CPO", cpo_pr_by_snr[snr_db]))
+        for label, d in pairs:
+            bc = d.get("by_class", {})
+            surf = bc.get(1, d)
+            uw = bc.get(0, d)
+            def _fmt(m: Dict[str, Any]) -> str:
+                if m.get("n_pos", 1) == 0 or np.isnan(m.get("average_precision", 0.0)):
+                    return "N/A (0 pos)"
+                return f"{m['precision']:.3f}/{m['recall']:.3f}/{m['average_precision']:.4f}"
+            print(f"{snr_db:>+8.1f} | {label:<8} | {d['accuracy']:5.1f}% | {_fmt(surf):>21} | {_fmt(uw):>21}")
+        print("-" * 124)
+    if ppo_overall is not None:
+        bc = ppo_overall.get("by_class", {})
+        surf = bc.get(1, ppo_overall)
+        uw = bc.get(0, ppo_overall)
+        s_str = f"{surf['precision']:.3f}/{surf['recall']:.3f}/{surf['average_precision']:.4f}"
+        u_str = f"{uw['precision']:.3f}/{uw['recall']:.3f}/{uw['average_precision']:.4f}"
+        print(f"{'ALL-SNR':>8} | {'PIML-PPO':<8} | {ppo_overall['accuracy']:5.1f}% | {s_str:>21} | {u_str:>21}")
+        print("-" * 124)
 
 
 def plot_precision_recall_vs_snr(
     ppo_pr_by_snr: Dict[float, Dict[str, Any]],
     cpo_pr_by_snr: Dict[float, Dict[str, Any]],
     out_fig_path: str = OUTPUT_PR_SNR_PLOT_PATH,
+    title_prefix: str = "2-Class BELLHOP Acoustic Classification",
+    ppo_overall: Dict[str, Any] = None,
 ) -> str:
     """
-    Plots Precision-Recall curves across various SNR levels for PIML-PPO and PIML-CPO
-    on the 2-Class (Surface Vessel vs. Underwater Vessel) BELLHOP test benchmark.
+    Plots Precision-Recall curves across SNR levels AND Metrics vs. SNR (dB) on a single figure
+    for PIML-PPO (and PIML-CPO if provided):
+      - Row 0: Surface Vessel Precision-Recall curves by SNR
+      - Row 1: Underwater Vessel Precision-Recall curves by SNR
+      - Row 2: Precision, Recall, AP, and Accuracy vs. SNR (dB)
     """
     snr_levels = sorted(ppo_pr_by_snr.keys())
     cmap = plt.cm.viridis(np.linspace(0.08, 0.95, len(snr_levels)))
+    has_cpo = bool(cpo_pr_by_snr)
+    ncols = 2 if has_cpo else 1
 
-    fig, axes = plt.subplots(1, 2, figsize=(15.0, 6.2), sharey=True)
-    panels = [
-        (axes[0], "PIML-PPO Precision-Recall Across SNR Levels", ppo_pr_by_snr),
-        (axes[1], "PIML-CPO Precision-Recall Across SNR Levels", cpo_pr_by_snr),
+    fig, axes = plt.subplots(3, ncols, figsize=(7.8 * ncols, 15.0), squeeze=False)
+    rows = [
+        (0, 1, "Surface Vessel"),
+        (1, 0, "Underwater Vessel"),
     ]
 
-    # Iso-F1 reference curves
+    # Iso-F1 reference curves on PR panels
     f_recall = np.linspace(0.05, 1.0, 200)
-    for f1_val in (0.4, 0.6, 0.8):
-        f_prec = (f1_val * f_recall) / (2.0 * f_recall - f1_val + 1e-12)
-        valid = (f_prec >= 0.0) & (f_prec <= 1.0) & (2.0 * f_recall > f1_val)
-        for ax in axes:
-            ax.plot(f_recall[valid], f_prec[valid], color="gray", ls=":", lw=0.9, alpha=0.55)
-            if np.any(valid):
-                idx_lbl = np.where(valid)[0][-1]
-                ax.text(0.98, min(0.98, f_prec[idx_lbl] + 0.015), f"F1={f1_val:.1f}",
-                        fontsize=7.5, color="gray", ha="right", alpha=0.75)
+    for r_idx, cls_idx, cls_label in rows:
+        row_axes = axes[r_idx]
+        for f1_val in (0.4, 0.6, 0.8):
+            f_prec = (f1_val * f_recall) / (2.0 * f_recall - f1_val + 1e-12)
+            valid = (f_prec >= 0.0) & (f_prec <= 1.0) & (2.0 * f_recall > f1_val)
+            for ax in row_axes:
+                ax.plot(f_recall[valid], f_prec[valid], color="gray", ls=":", lw=0.9, alpha=0.55)
+                if np.any(valid):
+                    idx_lbl = np.where(valid)[0][-1]
+                    ax.text(0.98, min(0.98, f_prec[idx_lbl] + 0.015), f"F1={f1_val:.1f}",
+                            fontsize=7.5, color="gray", ha="right", alpha=0.75)
 
-    for ax, title, pr_dict in panels:
-        for color, snr_db in zip(cmap, snr_levels):
-            res = pr_dict[snr_db]
-            ax.plot(
-                res["recall_curve"],
-                res["precision_curve"],
-                color=color,
-                lw=2.2,
-                label=f"SNR = {snr_db:+.0f} dB (AP = {res['average_precision']:.3f}, F1 = {res['f1']:.2f})",
-            )
-        ax.set_title(title, fontweight="bold", fontsize=11.5)
-        ax.set_xlabel("Recall (Surface Vessel)", fontsize=10.5)
-        ax.set_xlim(0.0, 1.02)
+        panel_specs = [(row_axes[0], f"PIML-PPO — {cls_label}", ppo_pr_by_snr)]
+        if has_cpo:
+            panel_specs.append((row_axes[1], f"PIML-CPO — {cls_label}", cpo_pr_by_snr))
+
+        for ax, title, pr_dict in panel_specs:
+            for color, snr_db in zip(cmap, snr_levels):
+                res = pr_dict[snr_db].get("by_class", {}).get(cls_idx, pr_dict[snr_db])
+                if res.get("n_pos", 1) == 0 or np.isnan(res.get("average_precision", 0.0)):
+                    continue
+                ax.plot(
+                    res["recall_curve"],
+                    res["precision_curve"],
+                    color=color,
+                    lw=2.1,
+                    label=f"SNR={snr_db:+.1f} dB (AP={res['average_precision']:.3f}, F1={res['f1']:.2f})",
+                )
+            if ppo_overall is not None and pr_dict is ppo_pr_by_snr:
+                ov = ppo_overall.get("by_class", {}).get(cls_idx, ppo_overall)
+                ax.plot(
+                    ov["recall_curve"],
+                    ov["precision_curve"],
+                    color="#111827",
+                    ls="--",
+                    lw=2.5,
+                    label=f"ALL Combined (AP={ov['average_precision']:.3f}, F1={ov['f1']:.2f})",
+                )
+            ax.set_title(title, fontweight="bold", fontsize=11.0)
+            ax.set_xlabel(f"Recall ({cls_label})", fontsize=10.0)
+            ax.set_xlim(0.0, 1.02)
+            ax.set_ylim(0.0, 1.05)
+            ax.grid(alpha=0.3)
+            ax.legend(loc="lower left", fontsize=8.0, framealpha=0.92)
+
+        row_axes[0].set_ylabel(f"Precision ({cls_label})", fontsize=10.0)
+
+    # Row 2: Precision, Recall, AP, and Accuracy vs. SNR (dB) on a single diagram per policy
+    snr_panels = [(axes[2, 0], "PIML-PPO — Metrics vs. SNR (dB)", ppo_pr_by_snr)]
+    if has_cpo:
+        snr_panels.append((axes[2, 1], "PIML-CPO — Metrics vs. SNR (dB)", cpo_pr_by_snr))
+
+    for ax, title, pr_dict in snr_panels:
+        xs = np.array(snr_levels, dtype=np.float64)
+        surf_p = [pr_dict[s].get("by_class", {}).get(1, pr_dict[s])["precision"] for s in snr_levels]
+        surf_r = [pr_dict[s].get("by_class", {}).get(1, pr_dict[s])["recall"] for s in snr_levels]
+        surf_ap = [pr_dict[s].get("by_class", {}).get(1, pr_dict[s])["average_precision"] for s in snr_levels]
+        uw_p = [pr_dict[s].get("by_class", {}).get(0, pr_dict[s])["precision"] for s in snr_levels]
+        uw_r = [pr_dict[s].get("by_class", {}).get(0, pr_dict[s])["recall"] for s in snr_levels]
+        uw_ap = [pr_dict[s].get("by_class", {}).get(0, pr_dict[s])["average_precision"] for s in snr_levels]
+        acc_n = [pr_dict[s]["accuracy"] / 100.0 for s in snr_levels]
+
+        ax.plot(xs, surf_p, color="#2563eb", marker="o", ls="-", lw=2.0, label="Surf Precision")
+        ax.plot(xs, surf_r, color="#2563eb", marker="s", ls="--", lw=2.0, label="Surf Recall")
+        ax.plot(xs, surf_ap, color="#1d4ed8", marker="^", ls=":", lw=1.8, label="Surf AP")
+        ax.plot(xs, uw_p, color="#ea580c", marker="o", ls="-", lw=2.0, label="UW Precision")
+        ax.plot(xs, uw_r, color="#ea580c", marker="s", ls="--", lw=2.0, label="UW Recall")
+        ax.plot(xs, uw_ap, color="#c2410c", marker="^", ls=":", lw=1.8, label="UW AP")
+        ax.plot(xs, acc_n, color="#16a34a", marker="D", ls="-", lw=2.2, label="Overall Acc")
+
+        ax.set_title(title, fontweight="bold", fontsize=11.0)
+        ax.set_xlabel("SNR (dB)", fontsize=10.0)
         ax.set_ylim(0.0, 1.05)
         ax.grid(alpha=0.3)
-        ax.legend(loc="lower left", fontsize=8.5, framealpha=0.92)
+        ax.legend(loc="lower right", fontsize=8.0, ncol=2, framealpha=0.92)
 
-    axes[0].set_ylabel("Precision (Surface Vessel)", fontsize=10.5)
+    axes[2, 0].set_ylabel("Score (0.0 – 1.0)", fontsize=10.0)
+
     fig.suptitle(
-        "2-Class BELLHOP Acoustic Classification: Precision-Recall Curves by SNR Level",
+        f"{title_prefix}: Precision-Recall Curves & Metrics by SNR Level",
         fontsize=13.0,
         fontweight="bold",
-        y=0.98,
+        y=0.985,
     )
-    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    plt.tight_layout(rect=[0, 0, 1, 0.965])
     plt.savefig(out_fig_path, dpi=300)
     plt.close(fig)
     print(f"[Saved] Precision-Recall vs. SNR Graph: {out_fig_path}")
@@ -231,27 +308,31 @@ def plot_training_and_eval_results(
 
     fig, axes = plt.subplots(2, 2, figsize=(15, 9.5))
 
+    has_cpo = bool(cpo_hist and cpo_test_eval)
     axes[0, 0].plot(ppo_hist["reward"], label="PIML-PPO (TiB-Fairness Reward)", color="royalblue", lw=2)
-    axes[0, 0].plot(cpo_hist["reward"], label="PIML-CPO (TiB-Fairness Reward)", color="darkorange", lw=2)
+    if has_cpo:
+        axes[0, 0].plot(cpo_hist["reward"], label="PIML-CPO (TiB-Fairness Reward)", color="darkorange", lw=2)
     axes[0, 0].set_title(
         "Multiscale TiB & Jain's Fairness Reward ($R_t$) on Train Split", fontweight="bold"
     )
     axes[0, 0].set_xlabel("Epoch")
-    axes[0, 0].set_ylabel("Mean Step Reward ($R_{\\mathrm{BW}} + R_{\\mathrm{Fairness}} + R_{\\mathrm{Class}}$)")
+    axes[0, 0].set_ylabel("Mean Step Reward ($R_{\\mathrm{Class}} + R_{\\mathrm{TiB\\_Fair}}$)")
     axes[0, 0].legend()
     axes[0, 0].grid(alpha=0.3)
 
     axes[0, 1].plot(ppo_hist["cost"], label="PIML-PPO Violations", color="royalblue", lw=2)
-    axes[0, 1].plot(cpo_hist["cost"], label="PIML-CPO Violations", color="darkorange", lw=2)
+    if has_cpo:
+        axes[0, 1].plot(cpo_hist["cost"], label="PIML-CPO Violations", color="darkorange", lw=2)
     axes[0, 1].axhline(cost_limit, color="crimson", linestyle="--", label=f"Hard Constraint Limit ($d={cost_limit}$)")
-    axes[0, 1].set_title("Physical Constraint Violations ($C_t$) — Doppler & TiB Scale Fairness", fontweight="bold")
+    axes[0, 1].set_title("Physical Constraint Violations ($C_t$) — TiB Scale Coherence", fontweight="bold")
     axes[0, 1].set_xlabel("Epoch")
     axes[0, 1].set_ylabel("Violation Frequency")
     axes[0, 1].legend()
     axes[0, 1].grid(alpha=0.3)
 
     axes[1, 0].plot(ppo_hist["accuracy"], label="PIML-PPO (Train)", color="royalblue", lw=2)
-    axes[1, 0].plot(cpo_hist["accuracy"], label="PIML-CPO (Train)", color="darkorange", lw=2)
+    if has_cpo:
+        axes[1, 0].plot(cpo_hist["accuracy"], label="PIML-CPO (Train)", color="darkorange", lw=2)
     axes[1, 0].set_title("2-Class Acoustic Training Accuracy (%)", fontweight="bold")
     axes[1, 0].set_xlabel("Epoch")
     axes[1, 0].set_ylabel("Classification Accuracy (%)")
@@ -259,17 +340,26 @@ def plot_training_and_eval_results(
     axes[1, 0].legend()
     axes[1, 0].grid(alpha=0.3)
 
-    valid_ds = [c for c in dataset_configs if c["name"] in ppo_test_eval and c["name"] in cpo_test_eval]
+    valid_ds = [c for c in dataset_configs if c["name"] in ppo_test_eval and (not has_cpo or c["name"] in cpo_test_eval)]
     ds_names = [c["name"] for c in valid_ds]
     x = np.arange(len(ds_names))
-    width = 0.34
+    width = 0.34 if has_cpo else 0.50
     ppo_te_accs = [ppo_test_eval[n]["accuracy"] for n in ds_names]
-    cpo_te_accs = [cpo_test_eval[n]["accuracy"] for n in ds_names]
-    bars1 = axes[1, 1].bar(x - width / 2, ppo_te_accs, width, label="PIML-PPO Held-Out Test (%)", color="royalblue", alpha=0.85)
-    bars2 = axes[1, 1].bar(x + width / 2, cpo_te_accs, width, label="PIML-CPO Held-Out Test (%)", color="darkorange", alpha=0.85)
+    bars1 = axes[1, 1].bar(
+        x - width / 2 if has_cpo else x,
+        ppo_te_accs,
+        width,
+        label="PIML-PPO Held-Out Test (%)",
+        color="royalblue",
+        alpha=0.85,
+    )
+    bars2 = []
+    if has_cpo:
+        cpo_te_accs = [cpo_test_eval[n]["accuracy"] for n in ds_names]
+        bars2 = axes[1, 1].bar(x + width / 2, cpo_te_accs, width, label="PIML-CPO Held-Out Test (%)", color="darkorange", alpha=0.85)
     axes[1, 1].set_xticks(x)
     axes[1, 1].set_xticklabels([
-        f"{n}\n(J={cpo_test_eval[n]['minute_fair_tib']:.3f}, dTiB={cpo_test_eval[n]['minute_delta_tib']:+.2f})"
+        f"{n}\n(SNR={ppo_test_eval[n].get('snr_peak', 0.0):.1f} dB, J={ppo_test_eval[n]['minute_fair_tib']:.3f}, dTiB={ppo_test_eval[n]['minute_delta_tib']:+.2f})"
         for n in ds_names
     ])
     axes[1, 1].set_ylim(0, 115)
@@ -341,10 +431,11 @@ def plot_minute_tib_fairness_diagnostics(
         means = np.array([r["metadata"]["minute_tib_stats"]["minute_mean_tib"] for r in recs])
         stds = np.array([r["metadata"]["minute_tib_stats"]["minute_std_tib"] for r in recs])
         fairs = np.array([r["metadata"]["minute_tib_stats"]["minute_fair_tib"] for r in recs])
+        mean_snr = float(np.mean([r["metadata"].get("snr_band_db", r["metadata"].get("snr_peak", 10.0)) for r in recs]))
 
         axes_h[0].hist(
             means, bins=10, density=True, alpha=0.40, color=c, edgecolor=c, lw=1.2,
-            label=f"{ds_name} ($\\mu$: {np.mean(means):.2f}, $\\sigma$: {np.std(means):.2f})"
+            label=f"{ds_name} (SNR={mean_snr:.1f} dB, $\\mu$: {np.mean(means):.2f}, $\\sigma$: {np.std(means):.2f})"
         )
         axes_h[0].axvline(np.mean(means), color=c, ls="--", lw=1.5)
 
@@ -454,5 +545,69 @@ def plot_minute_tib_fairness_diagnostics(
     plt.tight_layout()
     plt.savefig(out_change_path, dpi=300)
     plt.close(fig_c)
-    print(f"[Saved] DRL Per-Minute TiB Change Comparison: {out_change_path}")
+
+
+def plot_train_vs_val_accuracy(
+    ppo_hist: Dict[str, Any],
+    cpo_hist: Dict[str, Any],
+    dataset_configs: List[Dict[str, Any]] = None,
+    out_fig_path: str = "drl_train_vs_val_accuracy.png",
+):
+    """
+    Plots Train vs. Validation accuracy over training iterations (epochs) for both PPO and CPO:
+      - Left: Overall deterministic Train Accuracy vs. Validation Accuracy over epochs.
+      - Right: Per-dataset Validation Accuracy over epochs.
+    """
+    if dataset_configs is None:
+        dataset_configs = REAL_DATASET_CONFIGS
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 5.8))
+    fig.suptitle(
+        "Iterative Training vs. Validation Accuracy Over Epochs (PPO & CPO)",
+        fontsize=13, fontweight="bold",
+    )
+
+    ep_p = np.arange(1, len(ppo_hist.get("train_overall_acc", [])) + 1)
+    ep_c = np.arange(1, len(cpo_hist.get("train_overall_acc", [])) + 1)
+
+    if len(ep_p) > 0:
+        ax1.plot(ep_p, ppo_hist["train_overall_acc"], color="#38bdf8", ls="-", lw=2.0, label="PIML-PPO Train")
+        if ppo_hist.get("val_overall_acc"):
+            ax1.plot(ep_p, ppo_hist["val_overall_acc"], color="#38bdf8", ls="--", lw=2.0, label="PIML-PPO Validation")
+    if len(ep_c) > 0:
+        ax1.plot(ep_c, cpo_hist["train_overall_acc"], color="#4ade80", ls="-", lw=2.3, label="PIML-CPO Train")
+        if cpo_hist.get("val_overall_acc"):
+            ax1.plot(ep_c, cpo_hist["val_overall_acc"], color="#4ade80", ls="--", lw=2.3, label="PIML-CPO Validation")
+
+    ax1.set_title("Overall Train vs. Validation Accuracy", fontweight="bold")
+    ax1.set_xlabel("Iteration (Epoch)")
+    ax1.set_ylabel("Classification Accuracy (%)")
+    ax1.set_ylim(0, 105)
+    ax1.grid(alpha=0.3)
+    ax1.legend(loc="lower right", fontsize=9)
+
+    palette = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#ea580c", "#0891b2"]
+    for idx, cfg in enumerate(dataset_configs):
+        ds = cfg["name"]
+        c = palette[idx % len(palette)]
+        val_c = cpo_hist.get("test_ds_acc", {}).get(ds, [])
+        val_p = ppo_hist.get("test_ds_acc", {}).get(ds, [])
+        snr_seq = ppo_hist.get("test_ds_snr", {}).get(ds, []) or cpo_hist.get("test_ds_snr", {}).get(ds, [])
+        snr_tag = f", SNR={snr_seq[-1]:.1f} dB" if snr_seq else ""
+        if val_c:
+            ax2.plot(np.arange(1, len(val_c) + 1), val_c, color=c, ls="-", lw=2.1, label=f"{ds}{snr_tag} (CPO Val)")
+        if val_p:
+            ax2.plot(np.arange(1, len(val_p) + 1), val_p, color=c, ls=":", lw=1.4, alpha=0.8, label=f"{ds}{snr_tag} (PPO Val)")
+
+    ax2.set_title("Per-Dataset Validation Accuracy Over Epochs", fontweight="bold")
+    ax2.set_xlabel("Iteration (Epoch)")
+    ax2.set_ylabel("Validation Accuracy (%)")
+    ax2.set_ylim(0, 105)
+    ax2.grid(alpha=0.3)
+    ax2.legend(loc="lower right", fontsize=8, ncol=2)
+
+    plt.tight_layout()
+    plt.savefig(out_fig_path, dpi=300)
+    plt.close(fig)
+    print(f"[Saved] Train vs. Validation Accuracy Graph: {out_fig_path}")
 

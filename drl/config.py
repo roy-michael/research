@@ -20,9 +20,14 @@ OUTPUT_FAIRNESS_HIST_PATH = os.path.join(OUTPUT_DIR, "drl_minute_tib_fairness_hi
 OUTPUT_FAIRNESS_CHANGE_PATH = os.path.join(OUTPUT_DIR, "drl_minute_tib_change_comparison.png")
 OUTPUT_LIVE_DASHBOARD_PATH = os.path.join(OUTPUT_DIR, "drl_live_training_verification.png")
 OUTPUT_PR_SNR_PLOT_PATH = os.path.join(OUTPUT_DIR, "drl_precision_recall_snr.png")
+OUTPUT_REAL_PR_SNR_PLOT_PATH = os.path.join(OUTPUT_DIR, "drl_real_precision_recall_snr.png")
+OUTPUT_TRAIN_VAL_ACC_PATH = os.path.join(OUTPUT_DIR, "drl_train_vs_val_accuracy.png")
 FEATURE_CACHE_PATH = os.path.join(OUTPUT_DIR, "bellhop_2class_features_cache.pkl")
+REAL_FEATURE_CACHE_PATH = os.path.join(OUTPUT_DIR, "real_2class_features_cache.pkl")
 PPO_MODEL_PATH = os.path.join(OUTPUT_DIR, "ppo_model.pt")
+BEST_PPO_MODEL_PATH = os.path.join(OUTPUT_DIR, "ppo_best_val_model.pt")
 CPO_MODEL_PATH = os.path.join(OUTPUT_DIR, "cpo_model.pt")
+CROATIA_2026_NC_DIR = os.path.join(DEFAULT_RECORDINGS_DIR, "croatia_2026_nc")
 
 # 2-Class Classification Constants (Underwater Vessel vs. Surface Vessel)
 CLASS_UNDERWATER = 0
@@ -137,10 +142,15 @@ class DSPConfig:
     eval_snr_levels_db: List[float] = field(default_factory=lambda: list(EVAL_SNR_LEVELS_DB))
 
 
-# Stable 6-D subset of the 9-D extracted feature vector s_t:
-#   [0: mu_tib, 1: jain_tib, 2: delta_tib, 3: std_tib, 4: bw_mean, 8: snr_peak]
-# Excludes noisy 0.5s slice-level envelope/PLL jitter features: [5: masd, 6: plv_r, 7: inst_freq_std].
-STABLE_STATE_INDICES = (0, 1, 2, 3, 4, 8)
+# Stable 7-D subset of the 11-D extracted feature vector s_t:
+#   [0: mu_tib, 1: jain_tib, 2: delta_tib, 3: std_tib, 4: bw_mean, 8: snr_peak, 9: ped_bw_mean]
+STABLE_STATE_INDICES = (0, 1, 2, 3, 4, 8, 9)
+
+# Multi-objective 2-D vector reward components:
+#   [0: class, 1: tib_fair]
+REWARD_COMPONENT_NAMES = ("class", "tib_fair")
+NUM_REWARD_COMPONENTS = len(REWARD_COMPONENT_NAMES)
+REWARD_WEIGHTS = (1.0, 0.45)
 
 
 @dataclass
@@ -148,8 +158,10 @@ class TrainConfig:
     """Hyperparameters for 2-Class Physics-Informed PPO and CPO agent training."""
     reward_mode: str = "tib_fairness"  # "tib_fairness" or "pll_watershed"
     state_indices: tuple = STABLE_STATE_INDICES
-    state_dim: int = len(STABLE_STATE_INDICES)  # [mu_tib, jain_tib, delta_tib, std_tib, bw_mean, snr_peak]
-    action_dim: int = 4  # [delta_f, bw_action_norm, logit_underwater, logit_surface]
+    state_dim: int = len(STABLE_STATE_INDICES)  # [mu_tib, jain_tib, delta_tib, std_tib, bw_mean, snr_peak, ped_bw_mean]
+    action_dim: int = 2  # [logit_underwater, logit_surface]
+    reward_dim: int = NUM_REWARD_COMPONENTS
+    reward_weights: tuple = REWARD_WEIGHTS
     num_classes: int = NUM_CLASSES
     hidden_dim: int = 64
     epochs: int = 45
@@ -163,6 +175,6 @@ class TrainConfig:
     max_grad_norm: float = 0.5
     cost_limit: float = 0.05
     ppo_soft_lambda: float = 0.05
-    eval_interval: int = 2
+    eval_interval: int = 1
     seed: int = 42
     dataset_configs: List[Dict[str, Any]] = field(default_factory=lambda: BELLHOP_DATASET_CONFIGS)

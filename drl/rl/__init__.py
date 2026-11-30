@@ -12,6 +12,7 @@ from rl.agent import (
     train_piml_agent,
     evaluate_agent_by_dataset,
     evaluate_precision_recall_by_snr,
+    group_real_dataset_by_snr_bins,
 )
 
 __all__ = [
@@ -20,5 +21,6 @@ __all__ = [
     "train_piml_agent",
     "evaluate_agent_by_dataset",
     "evaluate_precision_recall_by_snr",
+    "group_real_dataset_by_snr_bins",
 ]
 

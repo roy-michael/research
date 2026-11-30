@@ -189,6 +189,15 @@ def segment_macro_lobes(psd_db, f_grid, df, prom_split_db=5.0):
         dom_lobe = max(cand_lobes, key=lambda lob: lob["energy_lin"])
         macro_lobes = cand_lobes
 
+    # Lightweight true integrated band SNR (dB): lobe excess power over ocean_floor_smooth vs. total band floor power
+    p_tot_lin = 10.0 ** (psd_db / 10.0)
+    p_floor_lin = 10.0 ** (ocean_floor_smooth / 10.0)
+    lobe_mask = (f_grid >= dom_lobe["f_start"]) & (f_grid <= dom_lobe["f_end"])
+    e_sig_excess = float(np.trapezoid(np.maximum(0.0, p_tot_lin[lobe_mask] - p_floor_lin[lobe_mask]), f_grid[lobe_mask])) if np.any(lobe_mask) else 0.0
+    e_noise_band = float(np.trapezoid(p_floor_lin, f_grid))
+    snr_band_db = float(10.0 * np.log10(max(1e-12, e_sig_excess) / max(1e-12, e_noise_band)))
+    dom_lobe["snr_band_db"] = snr_band_db
+
     return macro_lobes, dom_lobe, ocean_floor_smooth, ocean_ambient_db
 
 

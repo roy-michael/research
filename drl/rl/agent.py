@@ -10,20 +10,22 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.distributions import Normal
 
-from config import TrainConfig, CLASS_NAMES, NUM_CLASSES
+from config import TrainConfig, CLASS_NAMES, NUM_CLASSES, NUM_REWARD_COMPONENTS, REWARD_WEIGHTS
 from rl.env import AcousticPIMLEnv
 
 
 class PIMLActorCritic(nn.Module):
     """
-    Actor-Critic network with Dual Critics for 2-Class Physics-Informed RL:
-    - Actor outputs mean action mu(s_t) of size action_dim (4: [delta_f, bw_norm, logit_underwater, logit_surface])
-    - Reward Critic estimates V_R(s_t)
+    Actor-Critic network with Multi-Head Vector Reward Critic & Cost Critic for 2-Class Physics-Informed RL:
+    - Actor outputs mean action mu(s_t) of size action_dim (2: [logit_underwater, logit_surface])
+    - Reward Critic estimates V_R(s_t) in R^{reward_dim} for [class, tib_fair]
     - Cost Critic estimates V_C(s_t) for CPO constraint enforcement
     """
 
-    def __init__(self, state_dim: int = 6, action_dim: int = 4, hidden_dim: int = 64):
+    def __init__(self, state_dim: int = 7, action_dim: int = 2, hidden_dim: int = 64,
+                 reward_dim: int = NUM_REWARD_COMPONENTS):
         super().__init__()
+        self.reward_dim = reward_dim
         self.shared = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),
             nn.Tanh(),
@@ -37,7 +39,7 @@ class PIMLActorCritic(nn.Module):
         self.reward_critic = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),
             nn.Tanh(),
-            nn.Linear(hidden_dim, 1),
+            nn.Linear(hidden_dim, reward_dim),
         )
         self.cost_critic = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),
@@ -57,9 +59,16 @@ class PIMLActorCritic(nn.Module):
 
         log_prob = dist.log_prob(action).sum(dim=-1)
         entropy = dist.entropy().sum(dim=-1)
-        v_r = self.reward_critic(state).squeeze(-1)
+        v_r = self.reward_critic(state)
         v_c = self.cost_critic(state).squeeze(-1)
         return action, log_prob, entropy, v_r, v_c
+
+    def get_per_dim_log_probs(self, state: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        """Returns per-action-dimension log probabilities of shape (batch, action_dim)."""
+        features = self.shared(state)
+        mu = self.actor_mu(features)
+        std = torch.exp(self.actor_log_std)
+        return Normal(mu, std).log_prob(action)
 
 
 def train_piml_agent(
@@ -68,6 +77,9 @@ def train_piml_agent(
     train_cfg: TrainConfig = None,
     eval_env: Optional[AcousticPIMLEnv] = None,
     epoch_callback: Optional[Callable[[int, str, Dict[str, Any]], None]] = None,
+    init_model: Optional[PIMLActorCritic] = None,
+    lr_override: Optional[float] = None,
+    best_ckpt_path: Optional[str] = None,
 ) -> Tuple[PIMLActorCritic, Dict[str, list]]:
     """
     Trains the agent using either:
@@ -83,12 +95,24 @@ def train_piml_agent(
     np.random.seed(train_cfg.seed)
     torch.manual_seed(train_cfg.seed)
 
-    model = PIMLActorCritic(
-        state_dim=train_cfg.state_dim,
-        action_dim=train_cfg.action_dim,
-        hidden_dim=train_cfg.hidden_dim,
-    )
-    optimizer = optim.Adam(model.parameters(), lr=train_cfg.lr_actor_critic)
+    reward_dim = int(getattr(train_cfg, "reward_dim", NUM_REWARD_COMPONENTS))
+    reward_weights = getattr(train_cfg, "reward_weights", REWARD_WEIGHTS)
+    w_cls, w_tib = [float(w) for w in reward_weights[:2]]
+
+    if init_model is not None:
+        model = init_model
+    else:
+        model = PIMLActorCritic(
+            state_dim=train_cfg.state_dim,
+            action_dim=train_cfg.action_dim,
+            hidden_dim=train_cfg.hidden_dim,
+            reward_dim=reward_dim,
+        )
+    lr = float(lr_override) if lr_override is not None else train_cfg.lr_actor_critic
+    weight_decay = float(getattr(train_cfg, "weight_decay", 1e-3))
+    aux_cls_coef = float(getattr(train_cfg, "aux_cls_coef", 0.25))
+    optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    best_val_acc = -1.0
 
     log_lambda = torch.tensor(-0.5, requires_grad=True)
     lambda_optimizer = optim.Adam([log_lambda], lr=train_cfg.lr_lambda)
@@ -98,6 +122,8 @@ def train_piml_agent(
         "reward": [],
         "cost": [],
         "accuracy": [],
+        "train_overall_acc": [],
+        "val_overall_acc": [],
         "lambda": [],
         "train_ds_acc": {n: [] for n in ds_names},
         "test_ds_acc": {n: [] for n in ds_names},
@@ -105,6 +131,7 @@ def train_piml_agent(
         "test_ds_reward": {n: [] for n in ds_names},
         "test_ds_bw_gate": {n: [] for n in ds_names},
         "test_ds_target_bw": {n: [] for n in ds_names},
+        "test_ds_snr": {n: [] for n in ds_names},
     }
 
     for epoch_idx in range(train_cfg.epochs):
@@ -135,11 +162,13 @@ def train_piml_agent(
             state = next_state if not done else env.reset()[0]
 
         returns_r, returns_c = [], []
-        r_acc, c_acc = 0.0, 0.0
+        r_acc = np.zeros(reward_dim, dtype=np.float32)
+        c_acc = 0.0
         for r, c, d in zip(reversed(rewards), reversed(costs), reversed(dones)):
             if d:
-                r_acc, c_acc = 0.0, 0.0
-            r_acc = r + train_cfg.gamma * r_acc
+                r_acc = np.zeros(reward_dim, dtype=np.float32)
+                c_acc = 0.0
+            r_acc = np.asarray(r, dtype=np.float32) + train_cfg.gamma * r_acc
             c_acc = c + train_cfg.gamma * c_acc
             returns_r.insert(0, r_acc)
             returns_c.insert(0, c_acc)
@@ -147,14 +176,19 @@ def train_piml_agent(
         states_t = torch.FloatTensor(np.array(states))
         actions_t = torch.FloatTensor(np.array(actions))
         old_log_probs_t = torch.FloatTensor(np.array(log_probs))
-        returns_r_t = torch.FloatTensor(returns_r)
+        returns_r_t = torch.FloatTensor(np.array(returns_r))
         returns_c_t = torch.FloatTensor(returns_c)
         targets_t = torch.LongTensor(targets)
 
         with torch.no_grad():
             _, _, _, v_r_old, v_c_old = model.get_action_and_values(states_t, actions_t)
-            adv_r = returns_r_t - v_r_old
-            adv_r = (adv_r - adv_r.mean()) / (adv_r.std() + 1e-8)
+            old_per_dim_lp_t = model.get_per_dim_log_probs(states_t, actions_t)
+
+            # Independent per-component advantage normalization
+            adv_r_vec = returns_r_t - v_r_old
+            adv_r_vec = (adv_r_vec - adv_r_vec.mean(dim=0, keepdim=True)) / (adv_r_vec.std(dim=0, keepdim=True) + 1e-8)
+
+            adv_cls = w_cls * adv_r_vec[:, 0] + w_tib * adv_r_vec[:, 1]
 
             adv_c = returns_c_t - v_c_old
             adv_c = (adv_c - adv_c.mean()) / (adv_c.std() + 1e-8)
@@ -175,20 +209,19 @@ def train_piml_agent(
         ce_loss_fn = nn.CrossEntropyLoss(weight=torch.ones(NUM_CLASSES, dtype=torch.float32))
         for _ in range(train_cfg.update_iters):
             act_pred, new_log_probs, entropy, v_r_pred, v_c_pred = model.get_action_and_values(states_t, actions_t)
-            ratio = torch.exp(new_log_probs - old_log_probs_t)
+            ratio_total = torch.exp(new_log_probs - old_log_probs_t)
 
-            surr1_r = ratio * adv_r
-            surr2_r = torch.clamp(ratio, 1.0 - train_cfg.clip_eps, 1.0 + train_cfg.clip_eps) * adv_r
+            surr1_r = ratio_total * adv_cls
+            surr2_r = torch.clamp(ratio_total, 1.0 - train_cfg.clip_eps, 1.0 + train_cfg.clip_eps) * adv_cls
             policy_reward_loss = -torch.min(surr1_r, surr2_r).mean()
 
-            policy_cost_loss = (ratio * adv_c).mean()
+            policy_cost_loss = (ratio_total * adv_c).mean()
 
-            # Auxiliary physics-guided classification loss on the actor's action logits [2:2+NUM_CLASSES]
-            # to prevent policy gradient dilution in continuous action space
-            cls_logits_pred = model.actor_mu(model.shared(states_t))[:, 2:2 + NUM_CLASSES]
+            # Auxiliary physics-guided classification loss on the actor's action logits [:NUM_CLASSES]
+            cls_logits_pred = model.actor_mu(model.shared(states_t))[:, :NUM_CLASSES]
             aux_cls_loss = ce_loss_fn(cls_logits_pred, targets_t)
 
-            actor_loss = (policy_reward_loss + lam * policy_cost_loss) / (1.0 + lam) + 0.60 * aux_cls_loss
+            actor_loss = (policy_reward_loss + lam * policy_cost_loss) / (1.0 + lam) + aux_cls_coef * aux_cls_loss
             critic_loss = 0.5 * ((v_r_pred - returns_r_t) ** 2).mean() + 0.5 * ((v_c_pred - returns_c_t) ** 2).mean()
             total_loss = actor_loss + critic_loss - train_cfg.entropy_coef * entropy.mean()
 
@@ -197,7 +230,7 @@ def train_piml_agent(
             nn.utils.clip_grad_norm_(model.parameters(), train_cfg.max_grad_norm)
             optimizer.step()
 
-        history["reward"].append(float(np.mean(rewards)))
+        history["reward"].append(float(np.mean(np.sum(np.asarray(rewards), axis=-1))))
         history["cost"].append(avg_ep_cost)
         history["accuracy"].append(float(np.mean(accs) * 100.0))
         history["lambda"].append(lam)
@@ -212,6 +245,25 @@ def train_piml_agent(
         if should_eval:
             train_eval_epoch = evaluate_agent_by_dataset(env, model)
             test_eval_epoch = evaluate_agent_by_dataset(eval_env, model)
+            val_acc_epoch = test_eval_epoch.get("_overall_acc", 0.0)
+            history["train_overall_acc"].append(train_eval_epoch.get("_overall_acc", float(np.mean(accs) * 100.0)))
+            history["val_overall_acc"].append(val_acc_epoch)
+            if best_ckpt_path is not None and val_acc_epoch > best_val_acc:
+                best_val_acc = val_acc_epoch
+                torch.save(
+                    {
+                        "state_dict": model.state_dict(),
+                        "state_indices": tuple(train_cfg.state_indices),
+                        "state_dim": int(train_cfg.state_dim),
+                        "action_dim": int(train_cfg.action_dim),
+                        "reward_dim": int(train_cfg.reward_dim),
+                        "hidden_dim": int(train_cfg.hidden_dim),
+                        "reward_mode": train_cfg.reward_mode,
+                        "class_names": list(CLASS_NAMES),
+                        "best_val_acc": float(best_val_acc),
+                    },
+                    best_ckpt_path,
+                )
             for n in ds_names:
                 if n in train_eval_epoch:
                     history["train_ds_acc"][n].append(train_eval_epoch[n]["accuracy"])
@@ -221,8 +273,11 @@ def train_piml_agent(
                     history["test_ds_reward"][n].append(test_eval_epoch[n]["reward"])
                     history["test_ds_bw_gate"][n].append(test_eval_epoch[n]["bw_gate_hz"])
                     history["test_ds_target_bw"][n].append(test_eval_epoch[n]["target_bw_hz"])
+                    history["test_ds_snr"][n].append(test_eval_epoch[n]["snr_peak"])
         elif eval_env is not None and len(history["test_ds_acc"][ds_names[0]]) > 0:
             # Propagate last evaluated value to maintain uniform array lengths for live plotting
+            history["train_overall_acc"].append(history["train_overall_acc"][-1])
+            history["val_overall_acc"].append(history["val_overall_acc"][-1])
             for n in ds_names:
                 history["train_ds_acc"][n].append(history["train_ds_acc"][n][-1])
                 history["test_ds_acc"][n].append(history["test_ds_acc"][n][-1])
@@ -230,7 +285,9 @@ def train_piml_agent(
                 history["test_ds_reward"][n].append(history["test_ds_reward"][n][-1])
                 history["test_ds_bw_gate"][n].append(history["test_ds_bw_gate"][n][-1])
                 history["test_ds_target_bw"][n].append(history["test_ds_target_bw"][n][-1])
+                history["test_ds_snr"][n].append(history["test_ds_snr"][n][-1])
         else:
+            history["train_overall_acc"].append(float(np.mean(accs) * 100.0))
             for n in ds_names:
                 tr_acc_n = float(np.mean(ds_rollout_accs[n]) * 100.0) if ds_rollout_accs[n] else 0.0
                 history["train_ds_acc"][n].append(tr_acc_n)
@@ -261,6 +318,7 @@ def evaluate_agent_by_dataset(env: AcousticPIMLEnv, model: PIMLActorCritic) -> D
                 "minute_std_tib": [],
                 "minute_fair_tib": [],
                 "minute_delta_tib": [],
+                "snr_peak": [],
                 "pred_classes": [],
                 "target_classes": [],
             }
@@ -277,7 +335,7 @@ def evaluate_agent_by_dataset(env: AcousticPIMLEnv, model: PIMLActorCritic) -> D
 
             per_ds[ds_name]["correct"].append(info["correct"])
             per_ds[ds_name]["cost"].append(info["cost"])
-            per_ds[ds_name]["reward"].append(reward)
+            per_ds[ds_name]["reward"].append(info.get("reward_scalar", float(np.sum(reward))))
             per_ds[ds_name]["bw_gate_hz"].append(info["bw_action_hz"])
             per_ds[ds_name]["target_bw_hz"].append(info["target_bw_hz"])
             per_ds[ds_name]["bw_fit_reward"].append(info["bw_fit_reward"])
@@ -286,6 +344,7 @@ def evaluate_agent_by_dataset(env: AcousticPIMLEnv, model: PIMLActorCritic) -> D
             per_ds[ds_name]["minute_std_tib"].append(info["minute_std_tib"])
             per_ds[ds_name]["minute_fair_tib"].append(info["minute_fair_tib"])
             per_ds[ds_name]["minute_delta_tib"].append(info["minute_delta_tib"])
+            per_ds[ds_name]["snr_peak"].append(info.get("snr_band_db", info["snr_peak"]))
             per_ds[ds_name]["pred_classes"].append(info["pred_class"])
             per_ds[ds_name]["target_classes"].append(info["target_class"])
             class_correct[info["target_class"]].append(info["correct"])
@@ -304,9 +363,12 @@ def evaluate_agent_by_dataset(env: AcousticPIMLEnv, model: PIMLActorCritic) -> D
             "minute_std_tib": float(np.mean(vals["minute_std_tib"])),
             "minute_fair_tib": float(np.mean(vals["minute_fair_tib"])),
             "minute_delta_tib": float(np.mean(vals["minute_delta_tib"])),
+            "snr_peak": float(np.mean(vals["snr_peak"])),
         }
 
-    # Also compute aggregate 2-class accuracies
+    # Also compute aggregate 2-class accuracies and overall accuracy across all steps
+    all_correct = [c for vals in per_ds.values() for c in vals["correct"]]
+    summary["_overall_acc"] = float(np.mean(all_correct) * 100.0) if all_correct else 0.0
     summary["_classes"] = {
         CLASS_NAMES[c]: float(np.mean(class_correct[c]) * 100.0) if len(class_correct[c]) > 0 else 0.0
         for c in range(NUM_CLASSES)
@@ -363,9 +425,9 @@ def evaluate_precision_recall_by_snr(
             reward_mode=reward_mode,
             state_indices=state_indices,
         )
-        y_true_list = []
-        y_pred_list = []
-        y_score_list = []
+        target_list = []
+        pred_list = []
+        probs_list = []
 
         for rec_idx in range(len(env.dataset)):
             state, _ = env.reset(options={"rec_idx": rec_idx})
@@ -378,34 +440,75 @@ def evaluate_precision_recall_by_snr(
                 state, _, terminated, truncated, info = env.step(act_np)
                 done = terminated or truncated
 
-                y_true_list.append(int(info["target_class"] == pos_class))
-                y_pred_list.append(int(info["pred_class"] == pos_class))
-                y_score_list.append(float(info["probs"][pos_class]))
+                target_list.append(int(info["target_class"]))
+                pred_list.append(int(info["pred_class"]))
+                probs_list.append(np.asarray(info["probs"], dtype=np.float64))
 
-        y_true = np.asarray(y_true_list, dtype=np.int32)
-        y_pred = np.asarray(y_pred_list, dtype=np.int32)
-        y_score = np.asarray(y_score_list, dtype=np.float64)
+        targets_arr = np.asarray(target_list, dtype=np.int32)
+        preds_arr = np.asarray(pred_list, dtype=np.int32)
+        probs_mat = np.asarray(probs_list, dtype=np.float64)
+        acc_val = float(np.mean(targets_arr == preds_arr) * 100.0) if len(targets_arr) > 0 else 0.0
 
-        tp = int(np.sum((y_true == 1) & (y_pred == 1)))
-        fp = int(np.sum((y_true == 0) & (y_pred == 1)))
-        fn = int(np.sum((y_true == 1) & (y_pred == 0)))
-        tn = int(np.sum((y_true == 0) & (y_pred == 0)))
+        def _binary_metrics(c_idx: int) -> Dict[str, Any]:
+            y_t = (targets_arr == c_idx).astype(np.int32)
+            y_p = (preds_arr == c_idx).astype(np.int32)
+            y_s = probs_mat[:, c_idx] if probs_mat.ndim == 2 and probs_mat.shape[1] > c_idx else np.zeros(len(y_t))
+            tp = int(np.sum((y_t == 1) & (y_p == 1)))
+            fp = int(np.sum((y_t == 0) & (y_p == 1)))
+            fn = int(np.sum((y_t == 1) & (y_p == 0)))
+            p_val = tp / max(1, tp + fp)
+            r_val = tp / max(1, tp + fn)
+            f1_val = (2.0 * p_val * r_val) / max(1e-12, p_val + r_val)
+            p_curve, r_curve, ap_val = compute_precision_recall_curve(y_t, y_s)
+            n_pos = int(np.sum(y_t == 1))
+            return {
+                "precision_curve": p_curve,
+                "recall_curve": r_curve,
+                "average_precision": ap_val if n_pos > 0 else float("nan"),
+                "precision": float(p_val) if n_pos > 0 else float("nan"),
+                "recall": float(r_val) if n_pos > 0 else float("nan"),
+                "f1": float(f1_val) if n_pos > 0 else float("nan"),
+                "n_pos": n_pos,
+            }
 
-        precision_val = tp / max(1, tp + fp)
-        recall_val = tp / max(1, tp + fn)
-        f1_val = (2.0 * precision_val * recall_val) / max(1e-12, precision_val + recall_val)
-        acc_val = (tp + tn) / max(1, len(y_true)) * 100.0
-
-        prec_curve, rec_curve, ap = compute_precision_recall_curve(y_true, y_score)
+        by_class = {c: _binary_metrics(c) for c in range(NUM_CLASSES)}
+        primary = by_class[pos_class]
         results[float(snr_db)] = {
-            "precision_curve": prec_curve,
-            "recall_curve": rec_curve,
-            "average_precision": ap,
-            "precision": float(precision_val),
-            "recall": float(recall_val),
-            "f1": float(f1_val),
-            "accuracy": float(acc_val),
-            "n_samples": int(len(y_true)),
+            **primary,
+            "accuracy": acc_val,
+            "n_samples": int(len(targets_arr)),
+            "by_class": by_class,
         }
     return results
+
+
+def group_real_dataset_by_snr_bins(
+    real_dataset: list,
+    bin_edges: tuple = (-5.0, 0.0, 5.0, 10.0),
+) -> Dict[float, list]:
+    """
+    Groups real-world episodes into SNR buckets using each recording's local integrated
+    `snr_band_db` (or `snr_peak` fallback) and keys each non-empty bucket by its mean SNR (dB).
+    """
+    buckets: Dict[int, list] = {i: [] for i in range(len(bin_edges) + 1)}
+    for rec in real_dataset:
+        snr_val = float(rec["metadata"].get("snr_band_db", rec["metadata"].get("snr_peak", 10.0)))
+        b_idx = len(bin_edges)
+        for i, edge in enumerate(bin_edges):
+            if snr_val < edge:
+                b_idx = i
+                break
+        buckets[b_idx].append(rec)
+
+    grouped: Dict[float, list] = {}
+    for recs in buckets.values():
+        if not recs:
+            continue
+        mean_snr = round(float(np.mean([
+            r["metadata"].get("snr_band_db", r["metadata"].get("snr_peak", 10.0)) for r in recs
+        ])), 1)
+        while mean_snr in grouped:
+            mean_snr = round(mean_snr + 0.1, 1)
+        grouped[mean_snr] = recs
+    return dict(sorted(grouped.items()))
 

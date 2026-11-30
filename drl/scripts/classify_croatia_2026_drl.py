@@ -40,8 +40,8 @@ from dsp.feature_extractor import OfflineFeatureExtractor
 from rl.agent import PIMLActorCritic
 
 
-DEFAULT_INPUT_DIR = r"D:\RoyStudies\Recordings\croatia-2026"
-DEFAULT_OUT_DIR = os.path.join(OUTPUT_DIR, "croatia_2026_drl_detection")
+DEFAULT_INPUT_DIR = r"C:\Users\Roy\Recordings\croatia_2026_nc"
+DEFAULT_OUT_DIR = os.path.join(OUTPUT_DIR, "croatia_2026_nc_drl_detection")
 
 
 def load_trained_model(checkpoint_path: str):
@@ -53,10 +53,11 @@ def load_trained_model(checkpoint_path: str):
     ckpt = torch.load(checkpoint_path, map_location="cpu")
     state_indices = list(ckpt.get("state_indices", STABLE_STATE_INDICES))
     state_dim = int(ckpt.get("state_dim", len(state_indices)))
-    action_dim = int(ckpt.get("action_dim", 4))
+    action_dim = int(ckpt.get("action_dim", 2))
+    reward_dim = int(ckpt.get("reward_dim", 2))
     hidden_dim = int(ckpt.get("hidden_dim", 64))
 
-    model = PIMLActorCritic(state_dim=state_dim, action_dim=action_dim, hidden_dim=hidden_dim)
+    model = PIMLActorCritic(state_dim=state_dim, action_dim=action_dim, hidden_dim=hidden_dim, reward_dim=reward_dim)
     model.load_state_dict(ckpt["state_dict"])
     model.eval()
     return model, state_indices
@@ -120,12 +121,18 @@ def classify_file_with_drl(
             actions, _, _, _, _ = model.get_action_and_values(s_tensor, deterministic=True)
             actions_np = actions.cpu().numpy()
 
-        logits = np.clip(actions_np[:, 2:2 + len(CLASS_NAMES)], -5.0, 5.0)
+        if actions_np.shape[1] == len(CLASS_NAMES):
+            cls_start = 0
+            bw_preds = np.array([float(st["bw_mean"]) for st in steps], dtype=np.float32)
+        else:
+            cls_start = 1 if actions_np.shape[1] == (1 + len(CLASS_NAMES)) else 2
+            bw_idx = 0 if actions_np.shape[1] == (1 + len(CLASS_NAMES)) else 1
+            bw_preds = 70.0 + 12.0 * np.clip(actions_np[:, bw_idx], -5.0, 5.0)
+        logits = np.clip(actions_np[:, cls_start:cls_start + len(CLASS_NAMES)], -5.0, 5.0)
         shift = logits - np.max(logits, axis=1, keepdims=True)
         exp_l = np.exp(shift)
         probs = exp_l / (np.sum(exp_l, axis=1, keepdims=True) + 1e-8)
         preds = np.argmax(logits, axis=1)
-        bw_preds = 70.0 + 12.0 * np.clip(actions_np[:, 1], -5.0, 5.0)
 
         for j in range(len(steps)):
             t_min = (start_sec + (j + 0.5) * dsp_cfg.buffer_sec) / 60.0
@@ -212,7 +219,7 @@ def main():
     parser = argparse.ArgumentParser(description="Classify croatia-2026 WAV files using a saved DRL checkpoint")
     parser.add_argument("--input-dir", type=str, default=DEFAULT_INPUT_DIR, help="Directory containing .wav files")
     parser.add_argument("--out-dir", type=str, default=DEFAULT_OUT_DIR, help="Output directory for plots and CSV")
-    parser.add_argument("--agent", type=str, default="cpo", choices=["cpo", "ppo"], help="Which saved agent to use")
+    parser.add_argument("--agent", type=str, default="ppo", choices=["cpo", "ppo"], help="Which saved agent to use")
     parser.add_argument("--checkpoint", type=str, default=None, help="Optional explicit path to .pt checkpoint")
     parser.add_argument("--f-low", type=float, default=20.0, help="Low frequency bound (Hz) for feature extraction")
     parser.add_argument("--f-high", type=float, default=1600.0, help="High frequency bound (Hz) for feature extraction")

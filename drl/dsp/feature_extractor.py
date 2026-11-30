@@ -320,7 +320,9 @@ class OfflineFeatureExtractor:
         _, dom_lobe, _, ocean_ambient_db = segment_macro_lobes(psd_db, f_grid, df, bw_cfg["prom_split_db"])
         dom_lobe["ocean_ambient_db"] = float(ocean_ambient_db)
         snr_peak_db = float(dom_lobe["peak_psd"] - ocean_ambient_db)
+        snr_band_db = float(dom_lobe.get("snr_band_db", snr_peak_db))
         dom_lobe["snr_peak"] = snr_peak_db
+        dom_lobe["snr_band_db"] = snr_band_db
         dom_lobe["low_mid_ratio_db"] = low_mid_ratio_db
         snr_norm = float((snr_peak_db - 8.0) / 6.0)
         low_mid_norm = float(low_mid_ratio_db / 10.0)

@@ -27,6 +27,7 @@ from config import (
     CLASS_NAMES,
     NUM_CLASSES,
     FEATURE_CACHE_PATH,
+    REAL_FEATURE_CACHE_PATH,
 )
 from dsp.feature_extractor import OfflineFeatureExtractor
 
@@ -411,12 +412,12 @@ def build_train_test_real_datasets(
         dataset_configs = REAL_DATASET_CONFIGS
 
     # Check disk cache first if enabled
-    if getattr(dsp_cfg, "use_cache", True) and os.path.exists(FEATURE_CACHE_PATH):
+    if getattr(dsp_cfg, "use_cache", True) and os.path.exists(REAL_FEATURE_CACHE_PATH):
         try:
-            with open(FEATURE_CACHE_PATH, "rb") as f:
+            with open(REAL_FEATURE_CACHE_PATH, "rb") as f:
                 cached_data = pickle.load(f)
             if "train_dataset" in cached_data and "test_dataset" in cached_data:
-                print(f"  [Cache Hit] Loaded pre-extracted features from {FEATURE_CACHE_PATH}")
+                print(f"  [Cache Hit] Loaded pre-extracted features from {REAL_FEATURE_CACHE_PATH}")
                 return cached_data["train_dataset"], cached_data["test_dataset"]
         except Exception as e:
             print(f"  [Cache Warning] Failed to read cache ({e}), re-extracting features...")
@@ -479,6 +480,7 @@ def build_train_test_real_datasets(
             "bw_mean": bw_mean,
             "plv_mean": plv_mean,
             "snr_peak": snr_peak_db,
+            "snr_band_db": float(dom_lobe.get("snr_band_db", snr_peak_db)),
         }
         return {"steps": steps, "metadata": meta}
 
@@ -657,12 +659,12 @@ def build_train_test_real_datasets(
 
     if getattr(dsp_cfg, "use_cache", True):
         try:
-            os.makedirs(os.path.dirname(FEATURE_CACHE_PATH), exist_ok=True)
-            with open(FEATURE_CACHE_PATH, "wb") as f:
+            os.makedirs(os.path.dirname(REAL_FEATURE_CACHE_PATH), exist_ok=True)
+            with open(REAL_FEATURE_CACHE_PATH, "wb") as f:
                 pickle.dump({"train_dataset": train_dataset, "test_dataset": test_dataset}, f, protocol=pickle.HIGHEST_PROTOCOL)
-            print(f"  [Cache Saved] Saved pre-extracted features to {FEATURE_CACHE_PATH}")
+            print(f"  [Cache Saved] Saved pre-extracted features to {REAL_FEATURE_CACHE_PATH}")
         except Exception as e:
-            print(f"  [Cache Warning] Could not save cache to {FEATURE_CACHE_PATH}: {e}")
+            print(f"  [Cache Warning] Could not save cache to {REAL_FEATURE_CACHE_PATH}: {e}")
 
     return train_dataset, test_dataset
 
