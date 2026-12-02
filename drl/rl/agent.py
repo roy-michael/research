@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.distributions import Normal
+from torch.distributions import Categorical
 
 from config import (
     TrainConfig,
@@ -32,7 +32,8 @@ from rl.types import (
 class PIMLActorCritic(nn.Module):
     """
     Actor-Critic network with Multi-Head Vector Reward Critic for 2-Class Physics-Informed PPO:
-    - Actor outputs mean action mu(s_t) of size action_dim (2: [logit_underwater, logit_surface])
+    - Actor outputs unbounded class logits of size action_dim (2: [Underwater, Surface])
+      parameterizing a Categorical policy (no logit range clipping required)
     - Reward Critic estimates V_R(s_t) in R^{reward_dim} across all 8 reward heads:
       [class, mean_tib, std_tib, jain_tib, delta_tib, bw_regime, pll_coherence, spectral_tilt]
     """
@@ -47,9 +48,8 @@ class PIMLActorCritic(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
             nn.Tanh(),
         )
-        self.actor_mu = nn.Linear(hidden_dim, action_dim)
-        nn.init.zeros_(self.actor_mu.bias)
-        self.actor_log_std = nn.Parameter(torch.zeros(1, action_dim) - 0.35)
+        self.actor_logits = nn.Linear(hidden_dim, action_dim)
+        nn.init.zeros_(self.actor_logits.bias)
 
         self.reward_critic = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),
@@ -57,18 +57,21 @@ class PIMLActorCritic(nn.Module):
             nn.Linear(hidden_dim, reward_dim),
         )
 
+    def get_logits(self, state: torch.Tensor) -> torch.Tensor:
+        return self.actor_logits(self.shared(state))
+
     def get_action_and_values(self, state: torch.Tensor, action: torch.Tensor = None,
                               deterministic: bool = False):
-        features = self.shared(state)
-        mu = self.actor_mu(features)
-        std = torch.exp(self.actor_log_std)
-        dist = Normal(mu, std)
+        logits = self.get_logits(state)
+        dist = Categorical(logits=logits)
 
         if action is None:
-            action = mu if deterministic else dist.sample()
+            action = torch.argmax(logits, dim=-1) if deterministic else dist.sample()
+        else:
+            action = action.long()
 
-        log_prob = dist.log_prob(action).sum(dim=-1)
-        entropy = dist.entropy().sum(dim=-1)
+        log_prob = dist.log_prob(action)
+        entropy = dist.entropy()
         v_r = self.reward_critic(state)
         return action, log_prob, entropy, v_r
 
@@ -87,16 +90,19 @@ def _collect_rollout(
         s_tensor = torch.FloatTensor(state).unsqueeze(0)
         with torch.no_grad():
             action, log_prob, entropy, _ = model.get_action_and_values(s_tensor)
+            logits_t = model.get_logits(s_tensor)
+            probs_np = torch.softmax(logits_t, dim=-1).squeeze(0).numpy()
+            logits_np = logits_t.squeeze(0).numpy()
 
-        act_np = action.squeeze(0).numpy()
-        next_state, reward, terminated, truncated, info = env.step(act_np)
+        act_int = int(action.item())
+        next_state, reward, terminated, truncated, info = env.step(act_int)
         done = terminated or truncated
 
-        logits = np.asarray(info.get("class_logits", act_np[:NUM_CLASSES]), dtype=np.float32)
-        margin = float(abs(logits[1] - logits[0])) if len(logits) >= 2 else 0.0
+        margin = float(abs(logits_np[1] - logits_np[0])) if len(logits_np) >= 2 else 0.0
+        p_target = float(probs_np[info["target_class"]])
 
         batch.states.append(state)
-        batch.actions.append(act_np)
+        batch.actions.append(act_int)
         batch.log_probs.append(log_prob.item())
         batch.entropies.append(float(entropy.item()))
         batch.rewards.append(reward)
@@ -105,7 +111,7 @@ def _collect_rollout(
         batch.accs.append(info["correct"])
         batch.targets.append(info["target_class"])
         batch.pred_classes.append(info["pred_class"])
-        batch.p_targets.append(float(info["p_target"]))
+        batch.p_targets.append(p_target)
         batch.margins.append(margin)
         if info["dataset_name"] in batch.ds_rollout_accs:
             batch.ds_rollout_accs[info["dataset_name"]].append(info["correct"])
@@ -175,7 +181,7 @@ def _ppo_update_step(
 
         actor_loss = policy_reward_loss
         if aux_cls_coef > 0.0:
-            cls_logits_pred = model.actor_mu(model.shared(states_t))[:, :NUM_CLASSES]
+            cls_logits_pred = model.get_logits(states_t)[:, :NUM_CLASSES]
             actor_loss = actor_loss + aux_cls_coef * ce_loss_fn(cls_logits_pred, targets_t)
 
         critic_loss = 0.5 * ((v_r_pred - returns_r_t) ** 2).mean(dim=0).sum()
@@ -331,7 +337,7 @@ def train_piml_agent(
         )
 
         states_t = torch.FloatTensor(np.array(batch.states))
-        actions_t = torch.FloatTensor(np.array(batch.actions))
+        actions_t = torch.LongTensor(np.array(batch.actions))
         old_log_probs_t = torch.FloatTensor(np.array(batch.log_probs))
         returns_r_t = torch.FloatTensor(returns_r)
         targets_t = torch.LongTensor(batch.targets)
@@ -380,9 +386,15 @@ def _rollout_deterministic_episode(
         s_tensor = torch.FloatTensor(state).unsqueeze(0)
         with torch.no_grad():
             action, _, _, _ = model.get_action_and_values(s_tensor, deterministic=True)
-        act_np = action.squeeze(0).numpy()
-        state, reward, terminated, truncated, info = env.step(act_np)
+            logits_t = model.get_logits(s_tensor)
+            probs_np = torch.softmax(logits_t, dim=-1).squeeze(0).numpy()
+            logits_np = logits_t.squeeze(0).numpy()
+        state, reward, terminated, truncated, info = env.step(int(action.item()))
         done = terminated or truncated
+        info = dict(info)
+        info["class_logits"] = logits_np
+        info["probs"] = probs_np
+        info["p_target"] = float(probs_np[info["target_class"]])
         step_records.append((reward, info))
     return step_records
 

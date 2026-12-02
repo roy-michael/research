@@ -118,20 +118,11 @@ def classify_file_with_drl(
         )
         with torch.no_grad():
             s_tensor = torch.from_numpy(states_mat)
-            actions, _, _, _ = model.get_action_and_values(s_tensor, deterministic=True)
-            actions_np = actions.cpu().numpy()
+            logits_t = model.get_logits(s_tensor)
+            logits = logits_t.cpu().numpy()
+            probs = torch.softmax(logits_t, dim=-1).cpu().numpy()
 
-        if actions_np.shape[1] == len(CLASS_NAMES):
-            cls_start = 0
-            bw_preds = np.array([float(st["bw_mean"]) for st in steps], dtype=np.float32)
-        else:
-            cls_start = 1 if actions_np.shape[1] == (1 + len(CLASS_NAMES)) else 2
-            bw_idx = 0 if actions_np.shape[1] == (1 + len(CLASS_NAMES)) else 1
-            bw_preds = 70.0 + 12.0 * np.clip(actions_np[:, bw_idx], -5.0, 5.0)
-        logits = np.clip(actions_np[:, cls_start:cls_start + len(CLASS_NAMES)], -5.0, 5.0)
-        shift = logits - np.max(logits, axis=1, keepdims=True)
-        exp_l = np.exp(shift)
-        probs = exp_l / (np.sum(exp_l, axis=1, keepdims=True) + 1e-8)
+        bw_preds = np.array([float(st["bw_mean"]) for st in steps], dtype=np.float32)
         preds = np.argmax(logits, axis=1)
 
         for j in range(len(steps)):

@@ -63,14 +63,12 @@ def compute_state_reward_vector(
     step_data = state_context.step_data
     meta = state_context.meta
 
-    class_logits = action_out.class_logits
     pred_class = int(action_out.pred_class)
     target_class = int(meta["target_class"])
     is_correct = int(pred_class == target_class)
 
-    # 0. Classification accuracy & logit margin (the ONLY head tied to ground-truth labels)
-    margin = float(class_logits[target_class] - class_logits[1 - target_class])
-    r_class = (1.0 if is_correct else -1.0) + 0.5 * float(np.tanh(margin))
+    # 0. Classification accuracy reward (the ONLY head tied to ground-truth labels)
+    r_class = 1.0 if is_correct else -1.0
 
     # 1-4. Continuous Multiscale TiB Fairness & Scale-Drift components
     r_mean_tib = _continuous_regime_score(pred_class, float(step_data["minute_mean_tib"]), *regime_params["mean_tib"])
@@ -119,15 +117,23 @@ def compute_state_reward_vector(
     return weighted_vec, component_rewards
 
 
-def default_action_fn(action: np.ndarray, state_context: StateContext) -> ActionDecision:
+def default_action_fn(action: Any, state_context: StateContext) -> ActionDecision:
     """
-    Default function-based action decoder mapping raw agent logits to `ActionDecision`.
+    Default function-based action decoder mapping a discrete class index (or raw logits)
+    to `ActionDecision`.
     """
-    class_logits = np.clip(np.asarray(action[:NUM_CLASSES], dtype=np.float32), -5.0, 5.0)
-    shift_logits = class_logits - np.max(class_logits)
-    exp_l = np.exp(shift_logits)
-    probs = exp_l / (np.sum(exp_l) + 1e-8)
-    pred_class = int(np.argmax(class_logits))
+    act_arr = np.asarray(action)
+    if act_arr.ndim == 0 or act_arr.size == 1:
+        pred_class = int(act_arr.item())
+        probs = np.zeros(NUM_CLASSES, dtype=np.float32)
+        probs[pred_class] = 1.0
+        class_logits = np.zeros(NUM_CLASSES, dtype=np.float32)
+    else:
+        class_logits = np.asarray(act_arr[:NUM_CLASSES], dtype=np.float32)
+        shift_logits = class_logits - np.max(class_logits)
+        exp_l = np.exp(shift_logits)
+        probs = exp_l / (np.sum(exp_l) + 1e-8)
+        pred_class = int(np.argmax(class_logits))
     return ActionDecision(
         class_logits=class_logits,
         probs=probs,
@@ -188,11 +194,8 @@ class AcousticPIMLEnv(gym.Env):
         self.current_rec = None
         self.step_idx = 0
 
-        # Action: [logit_underwater, logit_surface]
-        self.action_space = spaces.Box(
-            low=np.array([-5.0, -5.0], dtype=np.float32),
-            high=np.array([5.0, 5.0], dtype=np.float32),
-        )
+        # Action: discrete class index (0: Underwater, 1: Surface)
+        self.action_space = spaces.Discrete(NUM_CLASSES)
 
         # Observation: continuous physical features (default 7-D stable subset)
         self.observation_space = spaces.Box(
