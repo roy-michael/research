@@ -6,4 +6,4 @@ bellhopcuda/
 .*.bkp
 __pycache__/
 *.pyc
-
+.idea/

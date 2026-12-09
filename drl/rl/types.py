@@ -259,9 +259,11 @@ class BinaryPRStats:
     recall: float
     f1: float
     n_pos: int
+    norm_precision_curve: Optional[np.ndarray] = None
+    norm_average_precision: float = float("nan")
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "precision_curve": self.precision_curve,
             "recall_curve": self.recall_curve,
             "average_precision": self.average_precision,
@@ -269,7 +271,11 @@ class BinaryPRStats:
             "recall": self.recall,
             "f1": self.f1,
             "n_pos": self.n_pos,
+            "norm_average_precision": self.norm_average_precision,
         }
+        if self.norm_precision_curve is not None:
+            out["norm_precision_curve"] = self.norm_precision_curve
+        return out
 
 
 @dataclass

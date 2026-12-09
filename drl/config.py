@@ -212,7 +212,7 @@ REWARD_COMPONENT_NAMES = (
     "spectral_tilt",
 )
 NUM_REWARD_COMPONENTS = len(REWARD_COMPONENT_NAMES)
-REWARD_WEIGHTS = (1.0, 0.15, 0.15, 0.20, 0.20, 0.35, 0.25, 0.20)
+REWARD_WEIGHTS = (0.01, 0.15, 0.15, 0.20, 0.20, 0.35, 0.25, 0.20)
 
 # Physics-informed regime parameters: (threshold, signed_scale)
 # Used by `rl.env._continuous_regime_score`:
@@ -266,4 +266,5 @@ class TrainConfig:
     ppo_soft_lambda: float = 0.05
     eval_interval: int = 1
     seed: int = 42
+    regime_activation: str = "tanh"  # "tanh", "sharp_tanh", "erf", "exp_decay", "gaussian_decay", "log_ratio", "asymmetric_piecewise"
     dataset_configs: List[Dict[str, Any]] = field(default_factory=lambda: BELLHOP_DATASET_CONFIGS)

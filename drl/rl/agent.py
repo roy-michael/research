@@ -538,15 +538,19 @@ def evaluate_agent_by_dataset(env: AcousticPIMLEnv, model: PIMLActorCritic) -> D
 def compute_precision_recall_curve(
     y_true: np.ndarray,
     y_score: np.ndarray,
+    class_balanced: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """
     Computes binary Precision-Recall curve and Average Precision (AP / AUC-PR)
     without external dependencies.
+    When `class_balanced=True`, normalizes precision to a 50/50 class prior via
+    P_bal = TPR / (TPR + FPR) so imbalanced classes share the same [0.5, 1.0] baseline.
     Returns (precision, recall, average_precision).
     """
     y_t = np.asarray(y_true, dtype=np.int32)
     y_s = np.asarray(y_score, dtype=np.float64)
     total_pos = int(np.sum(y_t == 1))
+    total_neg = int(np.sum(y_t == 0))
     if total_pos == 0 or len(y_t) == 0:
         return np.array([1.0, 0.0]), np.array([0.0, 1.0]), 0.0
 
@@ -556,7 +560,11 @@ def compute_precision_recall_curve(
     fp = np.cumsum(y_sorted == 0, dtype=np.float64)
 
     recall_pts = tp / float(total_pos)
-    precision_pts = tp / np.maximum(tp + fp, 1.0)
+    if class_balanced and total_neg > 0:
+        fpr_pts = fp / float(total_neg)
+        precision_pts = recall_pts / np.maximum(recall_pts + fpr_pts, 1e-12)
+    else:
+        precision_pts = tp / np.maximum(tp + fp, 1.0)
 
     precision = np.concatenate([[1.0], precision_pts])
     recall = np.concatenate([[0.0], recall_pts])
@@ -597,7 +605,8 @@ def _compute_binary_pr_metrics(
     p_val = tp / max(1, tp + fp)
     r_val = tp / max(1, tp + fn)
     f1_val = (2.0 * p_val * r_val) / max(1e-12, p_val + r_val)
-    p_curve, r_curve, ap_val = compute_precision_recall_curve(y_t, y_s)
+    p_curve, r_curve, ap_val = compute_precision_recall_curve(y_t, y_s, class_balanced=False)
+    np_curve, _, nap_val = compute_precision_recall_curve(y_t, y_s, class_balanced=True)
     n_pos = int(np.sum(y_t == 1))
     return BinaryPRStats(
         precision_curve=p_curve,
@@ -607,6 +616,8 @@ def _compute_binary_pr_metrics(
         recall=float(r_val) if n_pos > 0 else float("nan"),
         f1=float(f1_val) if n_pos > 0 else float("nan"),
         n_pos=n_pos,
+        norm_precision_curve=np_curve,
+        norm_average_precision=nap_val if n_pos > 0 else float("nan"),
     )
 
 

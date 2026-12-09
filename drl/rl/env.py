@@ -4,6 +4,8 @@ decoupled physics-informed rewards (Multiscale TiB, Jain's Fairness, Narrowband 
 PLL Coherence) and Constrained Policy Optimization (CPO) costs.
 """
 
+from functools import partial
+import math
 from typing import List, Dict, Any, Callable, Optional, Tuple, Sequence
 import numpy as np
 import gymnasium as gym
@@ -27,19 +29,49 @@ StateActionHook = Callable[[ActionDecision, StateContext], ActionDecision]
 RewardFn = Callable[[ActionDecision, StateContext, Sequence[float]], Tuple[np.ndarray, Dict[str, float]]]
 
 
+REGIME_ACTIVATIONS: Dict[str, Callable[[float], float]] = {
+    "tanh": lambda z: float(np.tanh(z)),
+    "sharp_tanh": lambda z: float(np.tanh(4.0 * z)),
+    "erf": lambda z: float(math.erf(z)),
+    "exp_decay": lambda z: float(2.0 * np.exp(min(z, 0.0)) - 1.0),
+    "gaussian_decay": lambda z: float(2.0 * np.exp(-(min(z, 0.0) ** 2)) - 1.0),
+    "log_ratio": lambda z: float(np.tanh(z)),
+    "asymmetric_piecewise": lambda z: float(np.tanh(3.0 * z)),
+}
+
+
 def _continuous_regime_score(
     pred_class: int,
     feature_val: float,
     threshold: float,
     scale: float,
+    activation: str = "tanh",
 ) -> float:
     """
-    Computes a smooth, continuous physical-consistency reward in [-1, 1] via:
-      `uw_affinity = tanh((feature_val - threshold) / scale)`
-    - Sign of `scale`: `+` means values > threshold favor Underwater; `-` means values < threshold favor Underwater.
-    - Magnitude `|scale|`: transition width in physical units (`±1 * |scale|` -> ±0.76, `±2 * |scale|` -> ±0.96).
+    Computes a bounded physical-consistency reward in [-1, 1] from `z = (feature_val - threshold) / scale`
+    using the selected `activation` in `REGIME_ACTIVATIONS`:
+      - `tanh`:                 tanh(z)
+      - `sharp_tanh`:           tanh(4.0 * z)  (calibrated steep soft-step, alpha=4)
+      - `erf`:                  erf(z)         (Gaussian CDF-shaped boundary)
+      - `exp_decay`:            2*exp(min(z, 0)) - 1   (shifted exponential potential well)
+      - `gaussian_decay`:       2*exp(-min(z, 0)^2) - 1 (shifted Gaussian potential well)
+      - `log_ratio`:            tanh(2.0 * sign(scale) * ln(x / tau)) when x, tau > 0, else tanh(z)
+      - `asymmetric_piecewise`: steep tanh(3*z) for Underwater; mild 0.25x penalty on Surface tonal FPs
     """
-    uw_affinity = float(np.tanh((feature_val - threshold) / scale))
+    if activation not in REGIME_ACTIVATIONS:
+        raise ValueError(f"Unknown regime_activation={activation!r}; expected one of {tuple(REGIME_ACTIVATIONS)}")
+
+    z = (feature_val - threshold) / scale
+    if activation == "log_ratio" and feature_val > 0.0 and threshold > 0.0:
+        uw_affinity = float(np.tanh(2.0 * np.sign(scale) * np.log(feature_val / threshold)))
+    elif activation == "asymmetric_piecewise":
+        if pred_class == CLASS_UNDERWATER:
+            return float(np.tanh(3.0 * z))
+        # Surface prediction: full reward when z < 0 (broadband/chaotic), mild 0.25x penalty when tonal (z >= 0)
+        return -float(np.tanh(z)) if z < 0.0 else -0.25 * float(np.tanh(z))
+    else:
+        uw_affinity = REGIME_ACTIVATIONS[activation](z)
+
     return uw_affinity if pred_class == CLASS_UNDERWATER else -uw_affinity
 
 
@@ -48,6 +80,7 @@ def compute_state_reward_vector(
     state_context: StateContext,
     reward_weights: Sequence[float] = REWARD_WEIGHTS,
     regime_params: Dict[str, tuple] = PHYSICS_REGIME_PARAMS,
+    regime_activation: str = "tanh",
 ) -> Tuple[np.ndarray, Dict[str, float]]:
     """
     Computes the 8-D multi-objective vector reward using `PHYSICS_REGIME_PARAMS`:
@@ -71,22 +104,22 @@ def compute_state_reward_vector(
     r_class = 1.0 if is_correct else -1.0
 
     # 1-4. Continuous Multiscale TiB Fairness & Scale-Drift components
-    r_mean_tib = _continuous_regime_score(pred_class, float(step_data["minute_mean_tib"]), *regime_params["mean_tib"])
-    r_std_tib = _continuous_regime_score(pred_class, float(step_data["minute_std_tib"]), *regime_params["std_tib"])
-    r_jain_tib = _continuous_regime_score(pred_class, float(step_data["minute_fair_tib"]), *regime_params["jain_tib"])
-    r_delta_tib = _continuous_regime_score(pred_class, float(step_data["minute_delta_tib"]), *regime_params["delta_tib"])
+    r_mean_tib = _continuous_regime_score(pred_class, float(step_data["minute_mean_tib"]), *regime_params["mean_tib"], activation=regime_activation)
+    r_std_tib = _continuous_regime_score(pred_class, float(step_data["minute_std_tib"]), *regime_params["std_tib"], activation=regime_activation)
+    r_jain_tib = _continuous_regime_score(pred_class, float(step_data["minute_fair_tib"]), *regime_params["jain_tib"], activation=regime_activation)
+    r_delta_tib = _continuous_regime_score(pred_class, float(step_data["minute_delta_tib"]), *regime_params["delta_tib"], activation=regime_activation)
 
     # 5. Narrowband vs. Broadband regime (watershed & pedestal bandwidth)
     bw_mean = float(step_data["bw_mean"])
     ped_bw_mean = float(step_data.get("pedestal_bw_mean", bw_mean))
-    r_bw_main = _continuous_regime_score(pred_class, bw_mean, *regime_params["bw_mean"])
-    r_bw_ped = _continuous_regime_score(pred_class, ped_bw_mean, *regime_params["pedestal_bw_mean"])
+    r_bw_main = _continuous_regime_score(pred_class, bw_mean, *regime_params["bw_mean"], activation=regime_activation)
+    r_bw_ped = _continuous_regime_score(pred_class, ped_bw_mean, *regime_params["pedestal_bw_mean"], activation=regime_activation)
     r_bw_regime = 0.5 * (r_bw_main + r_bw_ped)
 
     # 6. Digital PLL phase-lock & Hilbert envelope coherence
-    r_plv = _continuous_regime_score(pred_class, float(step_data["plv_r"]), *regime_params["plv_r"])
-    r_freq = _continuous_regime_score(pred_class, float(step_data["inst_freq_std"]), *regime_params["inst_freq_std"])
-    r_masd = _continuous_regime_score(pred_class, float(step_data.get("masd", 0.0)), *regime_params["masd"])
+    r_plv = _continuous_regime_score(pred_class, float(step_data["plv_r"]), *regime_params["plv_r"], activation=regime_activation)
+    r_freq = _continuous_regime_score(pred_class, float(step_data["inst_freq_std"]), *regime_params["inst_freq_std"], activation=regime_activation)
+    r_masd = _continuous_regime_score(pred_class, float(step_data.get("masd", 0.0)), *regime_params["masd"], activation=regime_activation)
     r_pll_coherence = (r_plv + r_freq + r_masd) / 3.0
 
     # 7. Low-to-mid spectral tilt (gated by SNR so background noise floor does not dominate)
@@ -94,7 +127,7 @@ def compute_state_reward_vector(
     min_snr_db = float(regime_params["spectral_tilt_min_snr_db"][0])
     if snr_peak >= min_snr_db:
         r_spectral_tilt = _continuous_regime_score(
-            pred_class, float(step_data.get("low_mid_ratio_db", 0.0)), *regime_params["low_mid_ratio_db"]
+            pred_class, float(step_data.get("low_mid_ratio_db", 0.0)), *regime_params["low_mid_ratio_db"], activation=regime_activation
         )
     else:
         r_spectral_tilt = 0.0
@@ -159,16 +192,20 @@ class AcousticPIMLEnv(gym.Env):
         state_action_hooks: Optional[List[StateActionHook]] = None,
         reward_fn: Optional[RewardFn] = None,
         reward_weights: Sequence[float] = REWARD_WEIGHTS,
+        regime_activation: str = "tanh",
         filter_noise_only: bool = True,
         min_signal_snr_db: float = -10.0,
     ):
         super().__init__()
         self.balanced_sampling = balanced_sampling
         self.reward_mode = reward_mode
+        self.regime_activation = regime_activation
         self.state_indices = list(STABLE_STATE_INDICES if state_indices is None else state_indices)
         self.action_fn: ActionFn = action_fn if action_fn is not None else default_action_fn
         self.state_action_hooks: List[StateActionHook] = list(state_action_hooks) if state_action_hooks else []
-        self.reward_fn: RewardFn = reward_fn if reward_fn is not None else compute_state_reward_vector
+        self.reward_fn: RewardFn = (
+            reward_fn if reward_fn is not None else partial(compute_state_reward_vector, regime_activation=regime_activation)
+        )
         self.reward_weights: Tuple[float, ...] = tuple(float(w) for w in reward_weights)
 
         # Enforce Classifier-only assumption by filtering out pure ambient noise / undetected recordings

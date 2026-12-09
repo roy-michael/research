@@ -177,93 +177,115 @@ def plot_precision_recall_vs_snr(
     ppo_overall: Dict[str, Any] = None,
 ) -> str:
     """
-    Plots Precision-Recall curves across SNR levels AND Metrics vs. SNR (dB) on a single figure
-    for PIML-PPO (and PIML-CPO if provided):
-      - Row 0: Surface Vessel Precision-Recall curves by SNR
-      - Row 1: Underwater Vessel Precision-Recall curves by SNR
-      - Row 2: Precision, Recall, AP, and Accuracy vs. SNR (dB)
+    Plots binary Precision-Recall curves (Underwater vs. Surface, 50/50 prevalence-normalized)
+    across SNR levels AND Metrics vs. SNR (dB) on a single figure:
+      - Row 0: Underwater vs. Surface Precision-Recall curves by SNR (1 curve per SNR)
+      - Row 1: Precision, Recall, Normalized AP, and Accuracy vs. SNR (dB)
     """
     snr_levels = sorted(ppo_pr_by_snr.keys())
-    cmap = plt.cm.viridis(np.linspace(0.08, 0.95, len(snr_levels)))
+    cmap = plt.cm.viridis(np.linspace(0.08, 0.92, len(snr_levels)))
     has_cpo = bool(cpo_pr_by_snr)
     ncols = 2 if has_cpo else 1
 
-    fig, axes = plt.subplots(3, ncols, figsize=(7.8 * ncols, 15.0), squeeze=False)
-    rows = [
-        (0, 1, "Surface Vessel"),
-        (1, 0, "Underwater Vessel"),
-    ]
+    fig, axes = plt.subplots(2, ncols, figsize=(8.6 * ncols, 11.4), squeeze=False)
+    pos_cls_idx = 0  # Underwater (target) vs. Surface (negative)
 
-    # Iso-F1 reference curves on PR panels
+    # Row 0: Binary Precision-Recall plot (Underwater vs. Surface)
+    pr_axes = axes[0]
     f_recall = np.linspace(0.05, 1.0, 200)
-    for r_idx, cls_idx, cls_label in rows:
-        row_axes = axes[r_idx]
+    for ax in pr_axes:
         for f1_val in (0.4, 0.6, 0.8):
             f_prec = (f1_val * f_recall) / (2.0 * f_recall - f1_val + 1e-12)
             valid = (f_prec >= 0.0) & (f_prec <= 1.0) & (2.0 * f_recall > f1_val)
-            for ax in row_axes:
-                ax.plot(f_recall[valid], f_prec[valid], color="gray", ls=":", lw=0.9, alpha=0.55)
-                if np.any(valid):
-                    idx_lbl = np.where(valid)[0][-1]
-                    ax.text(0.98, min(0.98, f_prec[idx_lbl] + 0.015), f"F1={f1_val:.1f}",
-                            fontsize=7.5, color="gray", ha="right", alpha=0.75)
+            ax.plot(f_recall[valid], f_prec[valid], color="gray", ls=":", lw=0.9, alpha=0.5)
+            if np.any(valid):
+                idx_lbl = np.where(valid)[0][-1]
+                ax.text(0.98, min(0.98, f_prec[idx_lbl] + 0.015), f"F1={f1_val:.1f}",
+                        fontsize=7.5, color="gray", ha="right", alpha=0.75)
+        ax.axhline(0.5, color="#9ca3af", ls="-.", lw=1.1, alpha=0.75, label="50/50 Balanced Baseline (0.50)")
 
-        panel_specs = [(row_axes[0], f"PIML-PPO — {cls_label}", ppo_pr_by_snr)]
-        if has_cpo:
-            panel_specs.append((row_axes[1], f"PIML-CPO — {cls_label}", cpo_pr_by_snr))
-
-        for ax, title, pr_dict in panel_specs:
-            for color, snr_db in zip(cmap, snr_levels):
-                res = pr_dict[snr_db].get("by_class", {}).get(cls_idx, pr_dict[snr_db])
-                if res.get("n_pos", 1) == 0 or np.isnan(res.get("average_precision", 0.0)):
-                    continue
-                ax.plot(
-                    res["recall_curve"],
-                    res["precision_curve"],
-                    color=color,
-                    lw=2.1,
-                    label=f"SNR={snr_db:+.1f} dB (AP={res['average_precision']:.3f}, F1={res['f1']:.2f})",
-                )
-            if ppo_overall is not None and pr_dict is ppo_pr_by_snr:
-                ov = ppo_overall.get("by_class", {}).get(cls_idx, ppo_overall)
-                ax.plot(
-                    ov["recall_curve"],
-                    ov["precision_curve"],
-                    color="#111827",
-                    ls="--",
-                    lw=2.5,
-                    label=f"ALL Combined (AP={ov['average_precision']:.3f}, F1={ov['f1']:.2f})",
-                )
-            ax.set_title(title, fontweight="bold", fontsize=11.0)
-            ax.set_xlabel(f"Recall ({cls_label})", fontsize=10.0)
-            ax.set_xlim(0.0, 1.02)
-            ax.set_ylim(0.0, 1.05)
-            ax.grid(alpha=0.3)
-            ax.legend(loc="lower left", fontsize=8.0, framealpha=0.92)
-
-        row_axes[0].set_ylabel(f"Precision ({cls_label})", fontsize=10.0)
-
-    # Row 2: Precision, Recall, AP, and Accuracy vs. SNR (dB) on a single diagram per policy
-    snr_panels = [(axes[2, 0], "PIML-PPO — Metrics vs. SNR (dB)", ppo_pr_by_snr)]
+    panel_specs = [(pr_axes[0], "PIML-PPO — Precision-Recall (Underwater vs. Surface)", ppo_pr_by_snr)]
     if has_cpo:
-        snr_panels.append((axes[2, 1], "PIML-CPO — Metrics vs. SNR (dB)", cpo_pr_by_snr))
+        panel_specs.append((pr_axes[1], "PIML-CPO — Precision-Recall (Underwater vs. Surface)", cpo_pr_by_snr))
+
+    for ax, title, pr_dict in panel_specs:
+        n_entries = 1  # baseline line
+        for color, snr_db in zip(cmap, snr_levels):
+            res = pr_dict[snr_db].get("by_class", {}).get(pos_cls_idx, pr_dict[snr_db])
+            nap = res.get("norm_average_precision", float("nan"))
+            ap_show = nap if np.isfinite(nap) else res.get("average_precision", float("nan"))
+            if res.get("n_pos", 1) == 0 or np.isnan(ap_show):
+                continue
+            p_curve = res.get("norm_precision_curve", res["precision_curve"])
+            ax.plot(
+                res["recall_curve"],
+                p_curve,
+                color=color,
+                ls="-",
+                lw=2.2,
+                label=f"SNR={snr_db:+.1f} dB (nAP={ap_show:.3f}, F1={res['f1']:.2f})",
+            )
+            n_entries += 1
+        if ppo_overall is not None and pr_dict is ppo_pr_by_snr:
+            ov = ppo_overall.get("by_class", {}).get(pos_cls_idx, ppo_overall)
+            ov_nap = ov.get("norm_average_precision", float("nan"))
+            ov_ap_show = ov_nap if np.isfinite(ov_nap) else ov.get("average_precision", float("nan"))
+            ov_p_curve = ov.get("norm_precision_curve", ov["precision_curve"])
+            ax.plot(
+                ov["recall_curve"],
+                ov_p_curve,
+                color="#111827",
+                ls="--",
+                lw=2.5,
+                label=f"ALL Combined (nAP={ov_ap_show:.3f}, F1={ov['f1']:.2f})",
+            )
+            n_entries += 1
+
+        ax.set_title(title, fontweight="bold", fontsize=11.0)
+        ax.set_xlabel("Recall (Underwater TPR)", fontsize=10.0)
+        ax.set_xlim(0.0, 1.02)
+        ax.set_ylim(0.0, 1.05)
+        ax.grid(alpha=0.3)
+        ax.legend(
+            loc="lower left",
+            fontsize=8.0,
+            ncol=1,
+            framealpha=0.92,
+        )
+
+    pr_axes[0].set_ylabel("Class-Normalized Precision (50/50 Prior)", fontsize=10.0)
+
+    # Row 1: Precision, Recall, Normalized AP, and Accuracy vs. SNR (dB) on a single diagram per policy
+    snr_panels = [(axes[1, 0], "PIML-PPO — Metrics vs. SNR (dB)", ppo_pr_by_snr)]
+    if has_cpo:
+        snr_panels.append((axes[1, 1], "PIML-CPO — Metrics vs. SNR (dB)", cpo_pr_by_snr))
 
     for ax, title, pr_dict in snr_panels:
         xs = np.array(snr_levels, dtype=np.float64)
         surf_p = [pr_dict[s].get("by_class", {}).get(1, pr_dict[s])["precision"] for s in snr_levels]
         surf_r = [pr_dict[s].get("by_class", {}).get(1, pr_dict[s])["recall"] for s in snr_levels]
-        surf_ap = [pr_dict[s].get("by_class", {}).get(1, pr_dict[s])["average_precision"] for s in snr_levels]
+        surf_ap = [
+            (lambda m: m.get("norm_average_precision") if np.isfinite(m.get("norm_average_precision", float("nan"))) else m["average_precision"])(
+                pr_dict[s].get("by_class", {}).get(1, pr_dict[s])
+            )
+            for s in snr_levels
+        ]
         uw_p = [pr_dict[s].get("by_class", {}).get(0, pr_dict[s])["precision"] for s in snr_levels]
         uw_r = [pr_dict[s].get("by_class", {}).get(0, pr_dict[s])["recall"] for s in snr_levels]
-        uw_ap = [pr_dict[s].get("by_class", {}).get(0, pr_dict[s])["average_precision"] for s in snr_levels]
+        uw_ap = [
+            (lambda m: m.get("norm_average_precision") if np.isfinite(m.get("norm_average_precision", float("nan"))) else m["average_precision"])(
+                pr_dict[s].get("by_class", {}).get(0, pr_dict[s])
+            )
+            for s in snr_levels
+        ]
         acc_n = [pr_dict[s]["accuracy"] / 100.0 for s in snr_levels]
 
         ax.plot(xs, surf_p, color="#2563eb", marker="o", ls="-", lw=2.0, label="Surf Precision")
         ax.plot(xs, surf_r, color="#2563eb", marker="s", ls="--", lw=2.0, label="Surf Recall")
-        ax.plot(xs, surf_ap, color="#1d4ed8", marker="^", ls=":", lw=1.8, label="Surf AP")
+        ax.plot(xs, surf_ap, color="#1d4ed8", marker="^", ls=":", lw=1.8, label="Surf nAP")
         ax.plot(xs, uw_p, color="#ea580c", marker="o", ls="-", lw=2.0, label="UW Precision")
         ax.plot(xs, uw_r, color="#ea580c", marker="s", ls="--", lw=2.0, label="UW Recall")
-        ax.plot(xs, uw_ap, color="#c2410c", marker="^", ls=":", lw=1.8, label="UW AP")
+        ax.plot(xs, uw_ap, color="#c2410c", marker="^", ls=":", lw=1.8, label="UW nAP")
         ax.plot(xs, acc_n, color="#16a34a", marker="D", ls="-", lw=2.2, label="Overall Acc")
 
         ax.set_title(title, fontweight="bold", fontsize=11.0)
@@ -272,15 +294,15 @@ def plot_precision_recall_vs_snr(
         ax.grid(alpha=0.3)
         ax.legend(loc="lower right", fontsize=8.0, ncol=2, framealpha=0.92)
 
-    axes[2, 0].set_ylabel("Score (0.0 – 1.0)", fontsize=10.0)
+    axes[1, 0].set_ylabel("Score (0.0 – 1.0)", fontsize=10.0)
 
     fig.suptitle(
-        f"{title_prefix}: Precision-Recall Curves & Metrics by SNR Level",
-        fontsize=13.0,
+        f"{title_prefix}\nCombined Precision-Recall & Metrics by SNR Level",
+        fontsize=12.0,
         fontweight="bold",
         y=0.985,
     )
-    plt.tight_layout(rect=[0, 0, 1, 0.965])
+    plt.tight_layout(rect=[0, 0, 1, 0.945])
     plt.savefig(out_fig_path, dpi=300)
     plt.close(fig)
     print(f"[Saved] Precision-Recall vs. SNR Graph: {out_fig_path}")
