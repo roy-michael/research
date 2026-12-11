@@ -5,7 +5,7 @@ pipeline on the real HaifaBay, Croatia, and AUV acoustic datasets.
 
 import os
 from dataclasses import dataclass, field
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 import numpy as np
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -267,4 +267,11 @@ class TrainConfig:
     eval_interval: int = 1
     seed: int = 42
     regime_activation: str = "tanh"  # "tanh", "sharp_tanh", "erf", "exp_decay", "gaussian_decay", "log_ratio", "asymmetric_piecewise"
+    weighting_mode: str = "fixed"  # "fixed", "lagrangian", "uncertainty", "pareto"
+    lagrangian_class_weight: float = 1.0
+    lagrangian_lr: float = 0.08
+    lagrangian_target_score: float = 0.25
+    lagrangian_max_lambda: float = 0.5
+    pareto_alpha: float = 1.0
+    pareto_eval_weights: Optional[tuple] = None
     dataset_configs: List[Dict[str, Any]] = field(default_factory=lambda: BELLHOP_DATASET_CONFIGS)

@@ -7,7 +7,7 @@ Typed data structures for `drl.rl`, cleanly separated into:
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import numpy as np
 
 
@@ -59,6 +59,7 @@ class RolloutBatch:
     pred_classes: List[int] = field(default_factory=list)
     p_targets: List[float] = field(default_factory=list)
     margins: List[float] = field(default_factory=list)
+    pareto_weights: List[np.ndarray] = field(default_factory=list)
     ds_rollout_accs: Dict[str, List[int]] = field(default_factory=dict)
 
 
@@ -152,6 +153,7 @@ class TrainingHistory:
     val_pred_surface_rate: List[float] = field(default_factory=list)
     reward_components: Dict[str, List[float]] = field(default_factory=dict)
     val_reward_components: Dict[str, List[float]] = field(default_factory=dict)
+    learned_weights: Dict[str, List[float]] = field(default_factory=dict)
     train_ds_acc: Dict[str, List[float]] = field(default_factory=dict)
     test_ds_acc: Dict[str, List[float]] = field(default_factory=dict)
     test_ds_cost: Dict[str, List[float]] = field(default_factory=dict)
@@ -166,6 +168,7 @@ class TrainingHistory:
         return cls(
             reward_components={r: [] for r in r_names},
             val_reward_components={r: [] for r in r_names},
+            learned_weights={r: [] for r in r_names},
             train_ds_acc={n: [] for n in ds_names},
             test_ds_acc={n: [] for n in ds_names},
             test_ds_cost={n: [] for n in ds_names},
@@ -192,6 +195,7 @@ class TrainingHistory:
             "val_pred_surface_rate": self.val_pred_surface_rate,
             "reward_components": self.reward_components,
             "val_reward_components": self.val_reward_components,
+            "learned_weights": self.learned_weights,
             "train_ds_acc": self.train_ds_acc,
             "test_ds_acc": self.test_ds_acc,
             "test_ds_cost": self.test_ds_cost,

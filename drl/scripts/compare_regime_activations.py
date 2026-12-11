@@ -9,6 +9,7 @@ Controlled parallel ablation of physics-informed regime activation functions in 
   - asymmetric_piecewise : sharp tanh(3*z) for Underwater; damped 0.25x penalty on Surface tonal FPs
 """
 
+import argparse
 import os
 import sys
 import random
@@ -28,6 +29,7 @@ from config import (  # noqa: E402
     BELLHOP_DATASET_CONFIGS,
     DSPConfig,
     OUTPUT_DIR,
+    REWARD_COMPONENT_NAMES,
     TRANSFER_DATASET_CONFIGS,
     TrainConfig,
 )
@@ -60,14 +62,19 @@ def _set_seeds(seed: int) -> None:
 
 
 def _run_single_activation(task_args):
-    act_key, act_label, color, bellhop_train, bellhop_test, real_val, real_test = task_args
+    act_key, act_label, color, no_class, bellhop_train, bellhop_test, real_val, real_test = task_args
     torch.set_num_threads(1)
 
     base_cfg = TrainConfig()
     _set_seeds(base_cfg.seed)
     is_cls_only = act_key == "classification_only"
     eff_activation = "tanh" if is_cls_only else act_key
-    eff_weights = (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) if is_cls_only else base_cfg.reward_weights
+    if is_cls_only:
+        eff_weights = (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    elif no_class:
+        eff_weights = (0.0,) + tuple(base_cfg.reward_weights[1:])
+    else:
+        eff_weights = base_cfg.reward_weights
     cfg = replace(
         base_cfg,
         regime_activation=eff_activation,
@@ -135,10 +142,89 @@ def _run_single_activation(task_args):
         "hms_acc": float(real_te_eval["HearMyShip"]["accuracy"]),
         "sc_acc": float(real_te_eval["ScooterClean"]["accuracy"]),
         "auv_acc": float(real_te_eval["AUV"]["accuracy"]),
+        "reward_history": {
+            k: list(hist.get("reward_components", {}).get(k, []))
+            for k in REWARD_COMPONENT_NAMES
+        },
+        "total_reward_history": list(hist.get("reward", [])),
+        "bh_reward_components": dict(bh_eval.get("_reward_components", {})),
+        "real_reward_components": dict(real_te_eval.get("_reward_components", {})),
     }
 
 
+def _plot_reward_components_grid(results, no_class: bool, out_path: str) -> None:
+    """Plots a 2x4 grid: one subplot per physics reward component + Total Reward across all activations."""
+    phys_components = [c for c in REWARD_COMPONENT_NAMES if c != "class"]
+    fig, axes = plt.subplots(2, 4, figsize=(18.5, 9.2))
+    axes_flat = axes.flatten()
+
+    for idx, comp in enumerate(phys_components):
+        ax = axes_flat[idx]
+        for r in results:
+            vals = r["reward_history"].get(comp, [])
+            if not vals:
+                continue
+            ep = np.arange(1, len(vals) + 1)
+            ax.plot(ep, vals, color=r["color"], lw=1.8, label=r["label"])
+        ax.axhline(0.0, color="#9ca3af", lw=0.8, ls="--")
+        ax.set_title(f"Reward Component: {comp}", fontweight="bold", fontsize=10.5)
+        ax.set_xlabel("Epoch")
+        ax.set_ylabel("Mean Weighted Reward")
+        ax.grid(alpha=0.3)
+
+    # Panel 8: Total Reward over epochs
+    ax_tot = axes_flat[7]
+    for r in results:
+        vals = r.get("total_reward_history", [])
+        if not vals:
+            continue
+        ep = np.arange(1, len(vals) + 1)
+        ax_tot.plot(ep, vals, color=r["color"], lw=1.8, label=r["label"])
+    ax_tot.axhline(0.0, color="#9ca3af", lw=0.8, ls="--")
+    ax_tot.set_title("Total Reward (Sum of Components)", fontweight="bold", fontsize=10.5)
+    ax_tot.set_xlabel("Epoch")
+    ax_tot.set_ylabel("Mean Total Reward")
+    ax_tot.grid(alpha=0.3)
+
+    handles, labels = axes_flat[0].get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.945),
+        ncol=min(4, len(labels)),
+        fontsize=8.5,
+        framealpha=0.92,
+    )
+    mode_tag = "No Classification Reward (class weight = 0.0)" if no_class else "With Classification Reward"
+    fig.suptitle(
+        f"Per-Component Physics Reward Trajectories by Activation Function ({mode_tag})",
+        fontsize=13.5,
+        fontweight="bold",
+        y=0.985,
+    )
+    plt.tight_layout(rect=[0, 0, 1, 0.89])
+    plt.savefig(out_path, dpi=300)
+    plt.close(fig)
+    print(f"[Saved] Per-Component Reward Grid -> {out_path}", flush=True)
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Compare physics-informed regime activation functions.")
+    parser.add_argument(
+        "--no-class",
+        action="store_true",
+        help="Disable the supervised `class` reward component (weight=0.0) while keeping all physics weights unchanged.",
+    )
+    args = parser.parse_args()
+    no_class = bool(args.no_class)
+
+    activations = (
+        tuple(a for a in ACTIVATIONS_TO_TEST if a[0] != "classification_only")
+        if no_class
+        else ACTIVATIONS_TO_TEST
+    )
+
     dsp_cfg = DSPConfig(use_bellhop_synthetic=True)
     bellhop_train, bellhop_test_by_snr = build_bellhop_train_test_datasets(dsp_cfg)
     bellhop_test = [rec for snr_recs in bellhop_test_by_snr.values() for rec in snr_recs]
@@ -147,11 +233,12 @@ def main() -> None:
     real_val, real_test = build_real_transfer_datasets(real_dsp_cfg, dataset_configs=TRANSFER_DATASET_CONFIGS)
 
     tasks = [
-        (act_key, act_label, color, bellhop_train, bellhop_test, real_val, real_test)
-        for act_key, act_label, color in ACTIVATIONS_TO_TEST
+        (act_key, act_label, color, no_class, bellhop_train, bellhop_test, real_val, real_test)
+        for act_key, act_label, color in activations
     ]
     n_workers = min(len(tasks), max(2, os.cpu_count() or 4))
-    print(f"[Parallel Ablation] Launching {len(tasks)} activation runs across {n_workers} workers...", flush=True)
+    mode_desc = "NO-CLASS (class_w=0.0)" if no_class else "STANDARD"
+    print(f"[Parallel Ablation | {mode_desc}] Launching {len(tasks)} activation runs across {n_workers} workers...", flush=True)
 
     results_by_key = {}
     with ProcessPoolExecutor(max_workers=n_workers) as pool:
@@ -165,7 +252,7 @@ def main() -> None:
                 flush=True,
             )
 
-    results = [results_by_key[k] for k, _, _ in ACTIVATIONS_TO_TEST]
+    results = [results_by_key[k] for k, _, _ in activations]
 
     print("\n" + "=" * 122)
     print(
@@ -180,6 +267,15 @@ def main() -> None:
             f"{r['hms_acc']:5.1f}% | {r['sc_acc']:6.1f}% | {r['auv_acc']:5.1f}%"
         )
     print("=" * 122)
+
+    phys_comps = [c for c in REWARD_COMPONENT_NAMES if c != "class"]
+    print("\nREAL HELD-OUT MEAN WEIGHTED REWARD PER COMPONENT:")
+    print(f"{'Activation':<28} | " + " | ".join(f"{c:>10}" for c in phys_comps))
+    print("-" * (31 + 13 * len(phys_comps)))
+    for r in results:
+        rc = r.get("real_reward_components", {})
+        print(f"{r['label']:<28} | " + " | ".join(f"{rc.get(c, 0.0):+10.4f}" for c in phys_comps))
+    print("-" * (31 + 13 * len(phys_comps)))
 
     # Plot 2x2 comparison figure
     fig, axes = plt.subplots(2, 2, figsize=(15.0, 10.6))
@@ -254,17 +350,22 @@ def main() -> None:
     ax11.grid(axis="y", alpha=0.3)
     ax11.legend(loc="lower right", fontsize=8.5)
 
+    mode_title = " (No Class Reward)" if no_class else ""
     fig.suptitle(
-        "Physics-Informed Regime Activation Ablation (45 Epochs, Seed 42)",
+        f"Physics-Informed Regime Activation Ablation{mode_title} (45 Epochs, Seed 42)",
         fontsize=13.5,
         fontweight="bold",
         y=0.985,
     )
     plt.tight_layout(rect=[0, 0, 1, 0.955])
-    out_path = os.path.join(OUTPUT_DIR, "drl_activation_comparison.png")
+    suffix = "_no_class" if no_class else ""
+    out_path = os.path.join(OUTPUT_DIR, f"drl_activation_comparison{suffix}.png")
     plt.savefig(out_path, dpi=300)
     plt.close(fig)
     print(f"\n[Saved] Activation Comparison Figure -> {out_path}", flush=True)
+
+    rc_out_path = os.path.join(OUTPUT_DIR, f"drl_activation_reward_components{suffix}.png")
+    _plot_reward_components_grid(results, no_class=no_class, out_path=rc_out_path)
 
 
 if __name__ == "__main__":

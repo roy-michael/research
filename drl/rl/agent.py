@@ -113,6 +113,8 @@ def _collect_rollout(
         batch.pred_classes.append(info["pred_class"])
         batch.p_targets.append(p_target)
         batch.margins.append(margin)
+        if "pareto_w" in info:
+            batch.pareto_weights.append(np.asarray(info["pareto_w"], dtype=np.float32))
         if info["dataset_name"] in batch.ds_rollout_accs:
             batch.ds_rollout_accs[info["dataset_name"]].append(info["correct"])
 
@@ -165,32 +167,56 @@ def _ppo_update_step(
     reward_weights_t: torch.Tensor,
     aux_cls_coef: float,
     train_cfg: TrainConfig,
-) -> None:
+    pareto_w_t: Optional[torch.Tensor] = None,
+    log_vars_param: Optional[nn.Parameter] = None,
+    active_mask_t: Optional[torch.Tensor] = None,
+    base_weights_sum: float = 1.0,
+) -> Optional[torch.Tensor]:
     """
     Runs `train_cfg.update_iters` clipped PPO updates using the Multi-Head Vector Critic:
     each reward head `k` has its own normalized advantage `adv_r_vec[:, k]` and critic `v_r_pred[:, k]`.
+    Supports fixed/Lagrangian vector weights, Pareto sample-wise weights, and Homoscedastic Uncertainty weighting.
     """
+    eff_weights_out = None
     for _ in range(train_cfg.update_iters):
         _, new_log_probs, entropy, v_r_pred = model.get_action_and_values(states_t, actions_t)
         ratio_total = torch.exp(new_log_probs - old_log_probs_t).unsqueeze(-1)  # (batch, 1)
 
         surr1_vec = ratio_total * adv_r_vec
         surr2_vec = torch.clamp(ratio_total, 1.0 - train_cfg.clip_eps, 1.0 + train_cfg.clip_eps) * adv_r_vec
-        policy_loss_vec = -torch.min(surr1_vec, surr2_vec).mean(dim=0)  # (reward_dim,)
-        policy_reward_loss = (reward_weights_t * policy_loss_vec).sum()
+        clipped_surr = torch.min(surr1_vec, surr2_vec)
+
+        if pareto_w_t is not None:
+            policy_reward_loss = -(clipped_surr * pareto_w_t).sum(dim=-1).mean()
+            critic_loss = 0.5 * ((v_r_pred - returns_r_t) ** 2).mean(dim=0).sum()
+        elif log_vars_param is not None:
+            s_k = torch.clamp(log_vars_param, -4.0, 4.0)
+            precision_vec = torch.exp(-s_k)
+            mask = active_mask_t if active_mask_t is not None else torch.ones_like(precision_vec)
+            raw_w = precision_vec.detach() * mask
+            eff_w = raw_w * (base_weights_sum / torch.clamp(raw_w.sum(), min=1e-8))
+            policy_loss_vec = -clipped_surr.mean(dim=0)
+            policy_reward_loss = (eff_w * policy_loss_vec).sum()
+            critic_mse_vec = 0.5 * ((v_r_pred - returns_r_t) ** 2).mean(dim=0)
+            critic_loss = (0.5 * precision_vec * critic_mse_vec + 0.5 * s_k).sum()
+            eff_weights_out = eff_w.detach().clone()
+        else:
+            policy_loss_vec = -clipped_surr.mean(dim=0)  # (reward_dim,)
+            policy_reward_loss = (reward_weights_t * policy_loss_vec).sum()
+            critic_loss = 0.5 * ((v_r_pred - returns_r_t) ** 2).mean(dim=0).sum()
 
         actor_loss = policy_reward_loss
         if aux_cls_coef > 0.0:
             cls_logits_pred = model.get_logits(states_t)[:, :NUM_CLASSES]
             actor_loss = actor_loss + aux_cls_coef * ce_loss_fn(cls_logits_pred, targets_t)
 
-        critic_loss = 0.5 * ((v_r_pred - returns_r_t) ** 2).mean(dim=0).sum()
         total_loss = actor_loss + critic_loss - train_cfg.entropy_coef * entropy.mean()
 
         optimizer.zero_grad()
         total_loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), train_cfg.max_grad_norm)
         optimizer.step()
+    return eff_weights_out
 
 
 def _save_best_checkpoint(
@@ -309,10 +335,16 @@ def train_piml_agent(
 
     reward_dim = int(getattr(train_cfg, "reward_dim", NUM_REWARD_COMPONENTS))
     reward_weights = getattr(train_cfg, "reward_weights", REWARD_WEIGHTS)
-    reward_weights_t = torch.tensor([float(w) for w in reward_weights[:reward_dim]], dtype=torch.float32)
+    weighting_mode = str(getattr(train_cfg, "weighting_mode", "fixed")).lower()
+    base_weights = np.array([float(w) for w in reward_weights[:reward_dim]], dtype=np.float32)
+    active_mask = (base_weights > 0.0).astype(np.float32)
+    base_weights_sum = float(np.sum(base_weights)) if float(np.sum(base_weights)) > 0.0 else 1.0
+    reward_weights_t = torch.tensor(base_weights, dtype=torch.float32)
+    active_mask_t = torch.tensor(active_mask, dtype=torch.float32)
 
+    obs_dim = int(env.observation_space.shape[0]) if env.observation_space.shape else int(train_cfg.state_dim)
     model = init_model if init_model is not None else PIMLActorCritic(
-        state_dim=train_cfg.state_dim,
+        state_dim=obs_dim,
         action_dim=train_cfg.action_dim,
         hidden_dim=train_cfg.hidden_dim,
         reward_dim=reward_dim,
@@ -321,7 +353,23 @@ def train_piml_agent(
     weight_decay = float(getattr(train_cfg, "weight_decay", 1e-3))
     # Default to 0.0 so policy updates are driven purely by the Multi-Head RL rewards
     aux_cls_coef = float(getattr(train_cfg, "aux_cls_coef", 0.0))
-    optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+    log_vars_param = nn.Parameter(torch.zeros(reward_dim)) if weighting_mode == "uncertainty" else None
+    param_groups = [{"params": list(model.parameters()), "weight_decay": weight_decay}]
+    if log_vars_param is not None:
+        param_groups.append({"params": [log_vars_param], "weight_decay": 0.0})
+    optimizer = optim.Adam(param_groups, lr=lr)
+
+    lambdas = base_weights.copy()
+    lag_class_w = float(getattr(train_cfg, "lagrangian_class_weight", 1.0))
+    lag_lr = float(getattr(train_cfg, "lagrangian_lr", 0.08))
+    lag_target = float(getattr(train_cfg, "lagrangian_target_score", 0.25))
+    lag_max = float(getattr(train_cfg, "lagrangian_max_lambda", 0.5))
+    if weighting_mode == "lagrangian":
+        lambdas[0] = lag_class_w
+        for k in range(1, reward_dim):
+            if active_mask[k] > 0.0:
+                lambdas[k] = float(np.clip(lambdas[k], 0.0, lag_max))
 
     ce_loss_fn = nn.CrossEntropyLoss(weight=torch.ones(NUM_CLASSES, dtype=torch.float32))
 
@@ -345,13 +393,36 @@ def train_piml_agent(
         adv_r_vec = _compute_advantages(model, states_t, actions_t, returns_r_t)
         avg_ep_cost = float(np.mean(batch.costs))
 
-        _ppo_update_step(
+        rewards_mat = np.asarray(batch.rewards, dtype=np.float32)
+        pareto_w_t = None
+        if weighting_mode == "pareto" and len(batch.pareto_weights) == len(batch.states):
+            pareto_w_t = torch.FloatTensor(np.array(batch.pareto_weights))
+            epoch_weights_np = np.mean(np.array(batch.pareto_weights), axis=0)
+        elif weighting_mode == "lagrangian":
+            lambdas[0] = lag_class_w
+            for k in range(1, reward_dim):
+                if active_mask[k] > 0.0:
+                    violation = lag_target - float(np.mean(rewards_mat[:, k]))
+                    lambdas[k] = float(np.clip(lambdas[k] + lag_lr * violation, 0.0, lag_max))
+            eff_l = lambdas * active_mask
+            eff_l[0] = lag_class_w
+            reward_weights_t = torch.tensor(eff_l, dtype=torch.float32)
+            epoch_weights_np = eff_l.copy()
+        else:
+            epoch_weights_np = base_weights
+
+        eff_uncert_w = _ppo_update_step(
             model, optimizer, ce_loss_fn,
             states_t, actions_t, old_log_probs_t, returns_r_t, targets_t,
             adv_r_vec, reward_weights_t, aux_cls_coef, train_cfg,
+            pareto_w_t=pareto_w_t,
+            log_vars_param=log_vars_param,
+            active_mask_t=active_mask_t,
+            base_weights_sum=base_weights_sum,
         )
+        if eff_uncert_w is not None:
+            epoch_weights_np = eff_uncert_w.cpu().numpy()
 
-        rewards_mat = np.asarray(batch.rewards, dtype=np.float32)
         history.reward.append(float(np.mean(np.sum(rewards_mat, axis=-1))))
         history.cost.append(avg_ep_cost)
         history.accuracy.append(float(np.mean(batch.accs) * 100.0))
@@ -362,6 +433,7 @@ def train_piml_agent(
         history.pred_surface_rate.append(float(np.mean([p == 1 for p in batch.pred_classes]) * 100.0))
         for k, r_name in enumerate(reward_names):
             history.reward_components[r_name].append(float(np.mean(rewards_mat[:, k])))
+            history.learned_weights[r_name].append(float(epoch_weights_np[k]))
 
         best_val_acc = _record_epoch_evaluation(
             epoch_idx, env, eval_env, model, train_cfg, history, ds_names,
@@ -578,6 +650,7 @@ def evaluate_precision_recall_on_dataset(
     state_indices=None,
     reward_mode: str = "tib_fairness",
     pos_class: int = 1,
+    pareto_eval_weights=None,
 ) -> Dict[str, Any]:
     """Evaluates Precision-Recall, AP, F1, Precision, Recall, and Accuracy on a single dataset."""
     return evaluate_precision_recall_by_snr(
@@ -586,6 +659,7 @@ def evaluate_precision_recall_on_dataset(
         state_indices=state_indices,
         reward_mode=reward_mode,
         pos_class=pos_class,
+        pareto_eval_weights=pareto_eval_weights,
     )[0.0]
 
 
@@ -627,11 +701,14 @@ def evaluate_precision_recall_by_snr(
     state_indices=None,
     reward_mode: str = "tib_fairness",
     pos_class: int = 1,
+    pareto_eval_weights=None,
 ) -> Dict[float, Dict[str, Any]]:
     """
     Evaluates a trained 2-class policy across each SNR level in `test_datasets_by_snr`,
     computing Precision-Recall curves, Average Precision (AP), Precision, Recall, F1, and Accuracy.
     """
+    n_state_idx = len(state_indices) if state_indices is not None else 7
+    pareto_cond = bool(model.shared[0].in_features > n_state_idx)
     results: Dict[float, Dict[str, Any]] = {}
     for snr_db in sorted(test_datasets_by_snr.keys()):
         env = AcousticPIMLEnv(
@@ -639,6 +716,8 @@ def evaluate_precision_recall_by_snr(
             balanced_sampling=False,
             reward_mode=reward_mode,
             state_indices=state_indices,
+            pareto_conditioning=pareto_cond,
+            pareto_eval_weights=pareto_eval_weights,
         )
         target_list, pred_list, probs_list = [], [], []
         for rec_idx in range(len(env.dataset)):

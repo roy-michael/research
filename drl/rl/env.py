@@ -17,6 +17,7 @@ from config import (
     CLASS_NAMES,
     NUM_CLASSES,
     STABLE_STATE_INDICES,
+    NUM_REWARD_COMPONENTS,
     REWARD_COMPONENT_NAMES,
     REWARD_WEIGHTS,
     PHYSICS_REGIME_PARAMS,
@@ -195,6 +196,9 @@ class AcousticPIMLEnv(gym.Env):
         regime_activation: str = "tanh",
         filter_noise_only: bool = True,
         min_signal_snr_db: float = -10.0,
+        pareto_conditioning: bool = False,
+        pareto_alpha: float = 1.0,
+        pareto_eval_weights: Optional[Sequence[float]] = None,
     ):
         super().__init__()
         self.balanced_sampling = balanced_sampling
@@ -207,6 +211,14 @@ class AcousticPIMLEnv(gym.Env):
             reward_fn if reward_fn is not None else partial(compute_state_reward_vector, regime_activation=regime_activation)
         )
         self.reward_weights: Tuple[float, ...] = tuple(float(w) for w in reward_weights)
+        self.pareto_conditioning = bool(pareto_conditioning)
+        self.pareto_alpha = float(pareto_alpha)
+        if pareto_eval_weights is not None:
+            w_ev = np.asarray(pareto_eval_weights, dtype=np.float32)
+            self.pareto_eval_weights = w_ev / max(1e-8, float(np.sum(w_ev)))
+        else:
+            self.pareto_eval_weights = None
+        self.current_pareto_w = np.full(NUM_REWARD_COMPONENTS, 1.0 / NUM_REWARD_COMPONENTS, dtype=np.float32)
 
         # Enforce Classifier-only assumption by filtering out pure ambient noise / undetected recordings
         if filter_noise_only:
@@ -234,16 +246,39 @@ class AcousticPIMLEnv(gym.Env):
         # Action: discrete class index (0: Underwater, 1: Surface)
         self.action_space = spaces.Discrete(NUM_CLASSES)
 
-        # Observation: continuous physical features (default 7-D stable subset)
+        # Observation: continuous physical features (plus Pareto preference vector if enabled)
+        obs_dim = len(self.state_indices) + (NUM_REWARD_COMPONENTS if self.pareto_conditioning else 0)
         self.observation_space = spaces.Box(
-            low=-np.inf, high=np.inf, shape=(len(self.state_indices),), dtype=np.float32
+            low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32
         )
 
     def _select_state(self, raw_s_t: np.ndarray) -> np.ndarray:
-        return np.asarray(raw_s_t, dtype=np.float32)[self.state_indices]
+        s = np.asarray(raw_s_t, dtype=np.float32)[self.state_indices]
+        if self.pareto_conditioning:
+            # Scale preference vector into the same numeric range as physical features so the MLP attends to it
+            return np.concatenate([s, 10.0 * self.current_pareto_w], axis=0)
+        return s
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
+        if self.pareto_conditioning:
+            if options and "pareto_weights" in options and options["pareto_weights"] is not None:
+                w = np.asarray(options["pareto_weights"], dtype=np.float32)
+                self.current_pareto_w = w / max(1e-8, float(np.sum(w)))
+            elif self.pareto_eval_weights is not None:
+                self.current_pareto_w = self.pareto_eval_weights.copy()
+            else:
+                if np.random.rand() < 0.5:
+                    # Trade-off sweep sample between w_class and distributed physics weights
+                    alpha = float(np.random.uniform(0.0, 1.0))
+                    phys_base = np.array(REWARD_WEIGHTS[1:NUM_REWARD_COMPONENTS], dtype=np.float32)
+                    phys_base = phys_base / max(1e-8, float(np.sum(phys_base)))
+                    w = np.concatenate([[alpha], (1.0 - alpha) * phys_base]).astype(np.float32)
+                else:
+                    w = np.random.dirichlet(
+                        np.full(NUM_REWARD_COMPONENTS, self.pareto_alpha, dtype=np.float64)
+                    ).astype(np.float32)
+                self.current_pareto_w = w
         if options and "rec_idx" in options:
             idx = options["rec_idx"]
         elif self.balanced_sampling and len(self.available_classes) > 1:
@@ -368,4 +403,7 @@ class AcousticPIMLEnv(gym.Env):
         outcome = self._compute_step_outcome(action_out, state_context)
         next_state, terminated = self._advance_step()
         stats = self._build_step_stats(action_out, state_context, outcome)
-        return next_state, outcome.reward_vec, terminated, False, stats.to_info_dict(action_out, outcome)
+        info = stats.to_info_dict(action_out, outcome)
+        if self.pareto_conditioning:
+            info["pareto_w"] = self.current_pareto_w.copy()
+        return next_state, outcome.reward_vec, terminated, False, info
