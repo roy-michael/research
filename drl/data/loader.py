@@ -994,7 +994,7 @@ def build_real_transfer_datasets(
                 train_files.extend(flist[:n_tr])
                 test_files.extend(flist[n_tr:])
         else:
-            rng_split = random.Random(42)
+            rng_split = random.Random(int(cfg.get("split_seed", 42)))
             flist = list(wav_files)
             rng_split.shuffle(flist)
             n_te = max(2, int(round(dsp_cfg.test_file_fraction * len(flist)))) if len(flist) >= 4 else 1

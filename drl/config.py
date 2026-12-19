@@ -73,8 +73,8 @@ TRANSFER_DATASET_CONFIGS: List[Dict[str, Any]] = [
         "name": "HearMyShip",
         "rel_path": r"hear_my_ship\V1",
         "recursive": True,
-        "train_eps": 60,
-        "test_eps": 20,
+        "train_eps": 48,
+        "test_eps": 32,
         "default_class": CLASS_SURFACE,
         "dataset_id": 0,
         "f_low": 20.0,
@@ -88,7 +88,7 @@ TRANSFER_DATASET_CONFIGS: List[Dict[str, Any]] = [
         "rel_path": r"scooter_clean",
         "recursive": True,
         "train_eps": 30,
-        "test_eps": 10,
+        "test_eps": 20,
         "default_class": CLASS_UNDERWATER,
         "dataset_id": 1,
         "f_low": 300.0,
@@ -101,8 +101,8 @@ TRANSFER_DATASET_CONFIGS: List[Dict[str, Any]] = [
         "name": "AUV",
         "rel_path": r"AUVExp_1_26",
         "recursive": True,
-        "train_eps": 30,
-        "test_eps": 10,
+        "train_eps": 24,
+        "test_eps": 16,
         "default_class": CLASS_UNDERWATER,
         "dataset_id": 2,
         "f_low": 300.0,
@@ -185,7 +185,7 @@ class DSPConfig:
     pll_max_freq_dev_hz: float = 60.0
     train_eps_per_dataset: int = 18
     test_eps_per_dataset: int = 6
-    test_file_fraction: float = 0.25
+    test_file_fraction: float = 0.40
     use_cache: bool = True
     num_workers: int = max(4, (os.cpu_count() or 8) - 2)
     use_bellhop_synthetic: bool = True
@@ -210,9 +210,10 @@ REWARD_COMPONENT_NAMES = (
     "bw_regime",
     "pll_coherence",
     "spectral_tilt",
+    "conjunction",
 )
 NUM_REWARD_COMPONENTS = len(REWARD_COMPONENT_NAMES)
-REWARD_WEIGHTS = (0.01, 0.15, 0.15, 0.20, 0.20, 0.35, 0.25, 0.20)
+REWARD_WEIGHTS = (0.01, 0.15, 0.15, 0.20, 0.20, 0.35, 0.25, 0.20, 0.30)
 
 # Physics-informed regime parameters: (threshold, signed_scale)
 # Used by `rl.env._continuous_regime_score`:

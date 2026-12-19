@@ -441,6 +441,7 @@ def plot_minute_tib_fairness_diagnostics(
         "BELLHOP_Underwater": "#f77f00",
         "BELLHOP_Surface": "#00b4d8",
         "ScooterClean": "#22c55e",
+        "EilatScooter": "#14b8a6",
         "HearMyShip": "#ec4899",
     }
 

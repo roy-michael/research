@@ -6,6 +6,7 @@ Parallel comparison of Multi-Head PPO reward-weighting methods:
   4. `pareto`      : Pareto Front Conditioning ([s_t, w] with Dirichlet-sampled preferences)
 """
 
+import argparse
 import os
 import sys
 import random
@@ -34,7 +35,9 @@ from data import build_bellhop_train_test_datasets, build_real_transfer_datasets
 from rl import (  # noqa: E402
     AcousticPIMLEnv,
     evaluate_agent_by_dataset,
+    evaluate_precision_recall_by_snr,
     evaluate_precision_recall_on_dataset,
+    group_real_dataset_by_snr_bins,
     train_piml_agent,
 )
 
@@ -43,7 +46,8 @@ METHODS_TO_TEST = (
     ("fixed", "Fixed Weights (Baseline)", "#2563eb"),
     ("lagrangian", "PPO-Lagrangian (Dynamic λ_k)", "#ea580c"),
     ("uncertainty", "Uncertainty Weighting (1/σ_k²)", "#059669"),
-    ("pareto", "Pareto Conditioning [s_t, w]", "#7c3aed"),
+    ("pareto", "Pareto FiLM [s_t, w]", "#7c3aed"),
+    ("physics_only", "Physics Only (w_class = 0)", "#64748b"),
 )
 
 
@@ -54,7 +58,7 @@ def _set_seeds(seed: int) -> None:
 
 
 def _run_single_method(task_args):
-    mode, label, color, bellhop_train, bellhop_test, real_val, real_test = task_args
+    mode, label, color, regime_activation, bellhop_train, bellhop_test, bellhop_test_by_snr, real_val, real_test, real_test_by_snr = task_args
     torch.set_num_threads(1)
 
     base_cfg = TrainConfig()
@@ -62,15 +66,24 @@ def _run_single_method(task_args):
 
     is_dynamic = mode in ("lagrangian", "uncertainty", "pareto")
     is_pareto = mode == "pareto"
+    is_phys_only = mode == "physics_only"
+    phys_only_weights = tuple(0.0 if i == 0 else float(w) for i, w in enumerate(base_cfg.reward_weights))
     # Dynamic/Pareto methods consume unweighted [-1, 1] rewards from env so critic/multipliers see true scales
-    env_weights = tuple(1.0 for _ in REWARD_COMPONENT_NAMES) if is_dynamic else base_cfg.reward_weights
+    if is_dynamic:
+        env_weights = tuple(1.0 for _ in REWARD_COMPONENT_NAMES)
+    elif is_phys_only:
+        env_weights = phys_only_weights
+    else:
+        env_weights = base_cfg.reward_weights
     phys_base = np.array(base_cfg.reward_weights[1:], dtype=np.float32)
     phys_base = phys_base / max(1e-8, float(np.sum(phys_base)))
     pareto_eval_w = tuple(float(x) for x in np.concatenate([[0.5], 0.5 * phys_base]))
 
     cfg = replace(
         base_cfg,
-        weighting_mode=mode,
+        regime_activation=regime_activation,
+        weighting_mode="fixed" if is_phys_only else mode,
+        reward_weights=phys_only_weights if is_phys_only else base_cfg.reward_weights,
         eval_interval=5,
         pareto_eval_weights=pareto_eval_w if is_pareto else None,
         dataset_configs=BELLHOP_DATASET_CONFIGS + TRANSFER_DATASET_CONFIGS,
@@ -131,11 +144,19 @@ def _run_single_method(task_args):
         real_test, model, state_indices=cfg.state_indices, pos_class=0,
         pareto_eval_weights=pareto_eval_w if is_pareto else None,
     )
+    bh_snr_pr = evaluate_precision_recall_by_snr(
+        bellhop_test_by_snr, model, state_indices=cfg.state_indices, pos_class=0,
+        pareto_eval_weights=pareto_eval_w if is_pareto else None,
+    )
+    real_snr_pr = evaluate_precision_recall_by_snr(
+        real_test_by_snr, model, state_indices=cfg.state_indices, pos_class=0,
+        pareto_eval_weights=pareto_eval_w if is_pareto else None,
+    )
 
-    # For Pareto-conditioned policy, sweep 10 preference vectors between w_phys (alpha=0) and w_class (alpha=1)
+    # For Pareto-conditioned policy, sweep 10 preference vectors across w_class in [0.3, 1.0]
     pareto_sweep = []
     if is_pareto:
-        for alpha in np.linspace(0.0, 1.0, 10):
+        for alpha in np.linspace(0.3, 1.0, 10):
             alpha_f = float(alpha)
             s_w = tuple(float(x) for x in np.concatenate([[alpha_f], (1.0 - alpha_f) * phys_base]))
             sw_env = AcousticPIMLEnv(
@@ -181,24 +202,33 @@ def _run_single_method(task_args):
         "hms_acc": float(real_te_eval["HearMyShip"]["accuracy"]),
         "sc_acc": float(real_te_eval["ScooterClean"]["accuracy"]),
         "auv_acc": float(real_te_eval["AUV"]["accuracy"]),
+        "bh_snr_nap": {float(k): float(v.get("norm_average_precision", v["average_precision"])) for k, v in bh_snr_pr.items()},
+        "real_snr_nap": {float(k): float(v.get("norm_average_precision", v["average_precision"])) for k, v in real_snr_pr.items()},
         "pareto_sweep": pareto_sweep,
     }
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Multi-head PPO weighting comparison")
+    parser.add_argument("--activation", type=str, default="tanh", help="Regime activation function")
+    args = parser.parse_args()
+    regime_activation = args.activation
+    suffix = f"_{regime_activation}" if regime_activation != "tanh" else ""
+
     dsp_cfg = DSPConfig(use_bellhop_synthetic=True)
     bellhop_train, bellhop_test_by_snr = build_bellhop_train_test_datasets(dsp_cfg)
     bellhop_test = [rec for snr_recs in bellhop_test_by_snr.values() for rec in snr_recs]
 
     real_dsp_cfg = replace(dsp_cfg, use_bellhop_synthetic=False)
     real_val, real_test = build_real_transfer_datasets(real_dsp_cfg, dataset_configs=TRANSFER_DATASET_CONFIGS)
+    real_test_by_snr = group_real_dataset_by_snr_bins(real_test, bin_edges=(-5.0, 0.0, 5.0, 10.0))
 
     tasks = [
-        (mode, label, color, bellhop_train, bellhop_test, real_val, real_test)
+        (mode, label, color, regime_activation, bellhop_train, bellhop_test, bellhop_test_by_snr, real_val, real_test, real_test_by_snr)
         for mode, label, color in METHODS_TO_TEST
     ]
     n_workers = min(len(tasks), max(2, os.cpu_count() or 4))
-    print(f"[Weighting Ablation] Launching {len(tasks)} methods across {n_workers} workers...", flush=True)
+    print(f"[Weighting Ablation | activation={regime_activation}] Launching {len(tasks)} methods across {n_workers} workers...", flush=True)
 
     results_by_mode = {}
     with ProcessPoolExecutor(max_workers=n_workers) as pool:
@@ -297,16 +327,18 @@ def main() -> None:
     # (1, 1) Accuracy comparison + Real dataset breakdown
     ax11 = axes[1, 1]
     x_idx = np.arange(len(results))
-    w = 0.20
+    w = 0.16
     bh_vals = [r["bh_acc"] for r in results]
     rt_vals = [r["real_test_acc"] for r in results]
     hms_vals = [r["hms_acc"] for r in results]
+    sc_vals = [r["sc_acc"] for r in results]
     auv_vals = [r["auv_acc"] for r in results]
-    ax11.bar(x_idx - 1.5 * w, bh_vals, width=w, color="#60a5fa", label="BELLHOP Test")
-    ax11.bar(x_idx - 0.5 * w, rt_vals, width=w, color="#f59e0b", label="Real Test")
-    ax11.bar(x_idx + 0.5 * w, hms_vals, width=w, color="#2563eb", label="HearMyShip (Surf)")
-    ax11.bar(x_idx + 1.5 * w, auv_vals, width=w, color="#16a34a", label="AUV (UW)")
-    min_bar = min(bh_vals + rt_vals + hms_vals + auv_vals)
+    ax11.bar(x_idx - 2.0 * w, bh_vals, width=w, color="#60a5fa", label="BELLHOP Test")
+    ax11.bar(x_idx - 1.0 * w, rt_vals, width=w, color="#f59e0b", label="Real Test")
+    ax11.bar(x_idx + 0.0 * w, hms_vals, width=w, color="#2563eb", label="HearMyShip (Surf)")
+    ax11.bar(x_idx + 1.0 * w, sc_vals, width=w, color="#ea580c", label="ScooterClean (UW)")
+    ax11.bar(x_idx + 2.0 * w, auv_vals, width=w, color="#16a34a", label="AUV (UW)")
+    min_bar = min(bh_vals + rt_vals + hms_vals + sc_vals + auv_vals)
     y_min = max(0.0, float(np.floor(min_bar / 5.0) * 5.0 - 10.0))
     ax11.set_xticks(x_idx)
     ax11.set_xticklabels([r["mode"] for r in results], rotation=12, ha="right")
@@ -323,7 +355,7 @@ def main() -> None:
         y=0.985,
     )
     plt.tight_layout(rect=[0, 0, 1, 0.955])
-    out_path = os.path.join(OUTPUT_DIR, "drl_weighting_methods_comparison.png")
+    out_path = os.path.join(OUTPUT_DIR, f"drl_weighting_methods_comparison{suffix}.png")
     plt.savefig(out_path, dpi=300)
     plt.close(fig)
     print(f"\n[Saved] Weighting Methods Comparison -> {out_path}", flush=True)
@@ -371,10 +403,57 @@ def main() -> None:
             y=0.98,
         )
         plt.tight_layout(rect=[0, 0, 1, 0.94])
-        p_out_path = os.path.join(OUTPUT_DIR, "drl_pareto_front_sweep.png")
+        p_out_path = os.path.join(OUTPUT_DIR, f"drl_pareto_front_sweep{suffix}.png")
         plt.savefig(p_out_path, dpi=300)
         plt.close(fig_p)
         print(f"[Saved] Pareto Front Sweep -> {p_out_path}", flush=True)
+
+    # Binned nAP vs. SNR summary & plot (BELLHOP + Real Held-Out)
+    bh_snrs = sorted(bellhop_test_by_snr.keys())
+    real_snrs = sorted(real_test_by_snr.keys())
+    print("\nBinned nAP vs. SNR (BELLHOP Test):")
+    print("  " + f"{'Method':<30} | " + " | ".join(f"{s:>6.1f}" for s in bh_snrs))
+    for r in results:
+        print("  " + f"{r['label']:<30} | " + " | ".join(f"{r['bh_snr_nap'].get(s, float('nan')):6.4f}" for s in bh_snrs))
+
+    print("\nBinned nAP vs. SNR (Real Held-Out Test):")
+    print("  " + f"{'Method':<30} | " + " | ".join(f"{s:>6.1f}" for s in real_snrs))
+    for r in results:
+        print("  " + f"{r['label']:<30} | " + " | ".join(f"{r['real_snr_nap'].get(s, float('nan')):6.4f}" for s in real_snrs))
+
+    fig_snr, (ax_bh, ax_rl) = plt.subplots(1, 2, figsize=(14.5, 5.5), sharey=True)
+    for r in results:
+        ax_bh.plot(
+            bh_snrs, [r["bh_snr_nap"].get(s, float("nan")) for s in bh_snrs],
+            "o-", color=r["color"], lw=2.0, label=r["label"],
+        )
+        ax_rl.plot(
+            real_snrs, [r["real_snr_nap"].get(s, float("nan")) for s in real_snrs],
+            "o-", color=r["color"], lw=2.0, label=r["label"],
+        )
+    ax_bh.axhline(0.5, color="#9ca3af", ls="-.", lw=1.0, alpha=0.75)
+    ax_rl.axhline(0.5, color="#9ca3af", ls="-.", lw=1.0, alpha=0.75)
+    ax_bh.set_title("BELLHOP Multi-SNR Test: nAP vs. SNR", fontweight="bold")
+    ax_bh.set_xlabel("SNR (dB)")
+    ax_bh.set_ylabel("Class-Normalized Average Precision (nAP)")
+    ax_bh.set_ylim(0.45, 1.03)
+    ax_bh.grid(alpha=0.3)
+    ax_bh.legend(loc="lower right", fontsize=8.2)
+
+    ax_rl.set_title("Real Held-Out Test: nAP vs. Binned SNR", fontweight="bold")
+    ax_rl.set_xlabel("Mean Bin SNR (dB)")
+    ax_rl.grid(alpha=0.3)
+    ax_rl.legend(loc="lower right", fontsize=8.2)
+
+    fig_snr.suptitle(
+        "SNR-Stratified Normalized Average Precision (nAP) Across Weighting Methods",
+        fontsize=13.0, fontweight="bold", y=0.98,
+    )
+    plt.tight_layout(rect=[0, 0, 1, 0.94])
+    snr_out_path = os.path.join(OUTPUT_DIR, f"drl_weighting_nap_vs_snr{suffix}.png")
+    plt.savefig(snr_out_path, dpi=300)
+    plt.close(fig_snr)
+    print(f"[Saved] nAP vs. SNR Comparison -> {snr_out_path}", flush=True)
 
 
 if __name__ == "__main__":

@@ -39,15 +39,35 @@ class PIMLActorCritic(nn.Module):
     """
 
     def __init__(self, state_dim: int = 7, action_dim: int = 2, hidden_dim: int = 64,
-                 reward_dim: int = NUM_REWARD_COMPONENTS):
+                 reward_dim: int = NUM_REWARD_COMPONENTS, pareto_dim: int = 0):
         super().__init__()
         self.reward_dim = reward_dim
-        self.shared = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim),
-            nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.Tanh(),
-        )
+        self.pareto_dim = int(pareto_dim)
+        self.phys_dim = state_dim - self.pareto_dim
+
+        if self.pareto_dim > 0:
+            # FiLM conditioning: w modulates hidden activations h' = gamma(w) * h + beta(w)
+            self.actor_fc1 = nn.Linear(self.phys_dim, hidden_dim)
+            self.actor_fc2 = nn.Linear(hidden_dim, hidden_dim)
+            self.film_gamma1 = nn.Linear(self.pareto_dim, hidden_dim)
+            self.film_beta1 = nn.Linear(self.pareto_dim, hidden_dim)
+            self.film_gamma2 = nn.Linear(self.pareto_dim, hidden_dim)
+            self.film_beta2 = nn.Linear(self.pareto_dim, hidden_dim)
+            nn.init.normal_(self.film_gamma1.weight, mean=0.0, std=0.01)
+            nn.init.normal_(self.film_gamma2.weight, mean=0.0, std=0.01)
+            nn.init.ones_(self.film_gamma1.bias)
+            nn.init.ones_(self.film_gamma2.bias)
+            nn.init.normal_(self.film_beta1.weight, mean=0.0, std=0.01)
+            nn.init.normal_(self.film_beta2.weight, mean=0.0, std=0.01)
+            nn.init.zeros_(self.film_beta1.bias)
+            nn.init.zeros_(self.film_beta2.bias)
+        else:
+            self.shared = nn.Sequential(
+                nn.Linear(state_dim, hidden_dim),
+                nn.Tanh(),
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.Tanh(),
+            )
         self.actor_logits = nn.Linear(hidden_dim, action_dim)
         nn.init.zeros_(self.actor_logits.bias)
 
@@ -58,6 +78,12 @@ class PIMLActorCritic(nn.Module):
         )
 
     def get_logits(self, state: torch.Tensor) -> torch.Tensor:
+        if self.pareto_dim > 0:
+            s_phys = state[..., :self.phys_dim]
+            w_cond = state[..., self.phys_dim:] / 10.0
+            h1 = torch.tanh(self.film_gamma1(w_cond) * self.actor_fc1(s_phys) + self.film_beta1(w_cond))
+            h2 = torch.tanh(self.film_gamma2(w_cond) * self.actor_fc2(h1) + self.film_beta2(w_cond))
+            return self.actor_logits(h2)
         return self.actor_logits(self.shared(state))
 
     def get_action_and_values(self, state: torch.Tensor, action: torch.Tensor = None,
@@ -343,11 +369,13 @@ def train_piml_agent(
     active_mask_t = torch.tensor(active_mask, dtype=torch.float32)
 
     obs_dim = int(env.observation_space.shape[0]) if env.observation_space.shape else int(train_cfg.state_dim)
+    pareto_dim = reward_dim if (weighting_mode == "pareto" and obs_dim > len(train_cfg.state_indices)) else 0
     model = init_model if init_model is not None else PIMLActorCritic(
         state_dim=obs_dim,
         action_dim=train_cfg.action_dim,
         hidden_dim=train_cfg.hidden_dim,
         reward_dim=reward_dim,
+        pareto_dim=pareto_dim,
     )
     lr = float(lr_override) if lr_override is not None else train_cfg.lr_actor_critic
     weight_decay = float(getattr(train_cfg, "weight_decay", 1e-3))
@@ -708,7 +736,7 @@ def evaluate_precision_recall_by_snr(
     computing Precision-Recall curves, Average Precision (AP), Precision, Recall, F1, and Accuracy.
     """
     n_state_idx = len(state_indices) if state_indices is not None else 7
-    pareto_cond = bool(model.shared[0].in_features > n_state_idx)
+    pareto_cond = bool(getattr(model, "pareto_dim", 0) > 0 or (hasattr(model, "shared") and model.shared[0].in_features > n_state_idx))
     results: Dict[float, Dict[str, Any]] = {}
     for snr_db in sorted(test_datasets_by_snr.keys()):
         env = AcousticPIMLEnv(

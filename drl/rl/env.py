@@ -133,6 +133,19 @@ def compute_state_reward_vector(
     else:
         r_spectral_tilt = 0.0
 
+    # 8. Soft-AND / Min conjunction across (bw_regime, pll_coherence, mean_tib) BEFORE asymmetry:
+    # prevents additive compensation when a surface vessel has tonal coherence but wide bandwidth
+    sign_uw = 1.0 if pred_class == CLASS_UNDERWATER else -1.0
+    uw_conj = min(sign_uw * r_bw_regime, sign_uw * r_pll_coherence, sign_uw * r_mean_tib)
+    r_conjunction = uw_conj if pred_class == CLASS_UNDERWATER else -uw_conj
+
+    # Selective asymmetric penalty for Surface predictions on tonal-prone features (jain_tib, pll_coherence)
+    if pred_class == CLASS_SURFACE:
+        if r_jain_tib < 0.0:
+            r_jain_tib *= 0.25
+        if r_pll_coherence < 0.0:
+            r_pll_coherence *= 0.25
+
     raw_values = (
         r_class,
         r_mean_tib,
@@ -142,6 +155,7 @@ def compute_state_reward_vector(
         r_bw_regime,
         r_pll_coherence,
         r_spectral_tilt,
+        r_conjunction,
     )
     weights = [float(w) for w in reward_weights[:len(REWARD_COMPONENT_NAMES)]]
     weighted_vec = np.array([w * r for w, r in zip(weights, raw_values)], dtype=np.float32)
@@ -268,16 +282,11 @@ class AcousticPIMLEnv(gym.Env):
             elif self.pareto_eval_weights is not None:
                 self.current_pareto_w = self.pareto_eval_weights.copy()
             else:
-                if np.random.rand() < 0.5:
-                    # Trade-off sweep sample between w_class and distributed physics weights
-                    alpha = float(np.random.uniform(0.0, 1.0))
-                    phys_base = np.array(REWARD_WEIGHTS[1:NUM_REWARD_COMPONENTS], dtype=np.float32)
-                    phys_base = phys_base / max(1e-8, float(np.sum(phys_base)))
-                    w = np.concatenate([[alpha], (1.0 - alpha) * phys_base]).astype(np.float32)
-                else:
-                    w = np.random.dirichlet(
-                        np.full(NUM_REWARD_COMPONENTS, self.pareto_alpha, dtype=np.float64)
-                    ).astype(np.float32)
+                # Sample w_class in [0.3, 1.0] from Beta(0.2, 0.2) to avoid single-class collapse
+                alpha = float(0.3 + 0.7 * np.random.beta(0.2, 0.2))
+                phys_base = np.array(REWARD_WEIGHTS[1:NUM_REWARD_COMPONENTS], dtype=np.float32)
+                phys_base = phys_base / max(1e-8, float(np.sum(phys_base)))
+                w = np.concatenate([[alpha], (1.0 - alpha) * phys_base]).astype(np.float32)
                 self.current_pareto_w = w
         if options and "rec_idx" in options:
             idx = options["rec_idx"]

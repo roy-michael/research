@@ -70,7 +70,7 @@ def _run_single_activation(task_args):
     is_cls_only = act_key == "classification_only"
     eff_activation = "tanh" if is_cls_only else act_key
     if is_cls_only:
-        eff_weights = (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        eff_weights = (1.0,) + (0.0,) * (len(base_cfg.reward_weights) - 1)
     elif no_class:
         eff_weights = (0.0,) + tuple(base_cfg.reward_weights[1:])
     else:

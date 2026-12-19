@@ -26,6 +26,7 @@ THEME = {
     "BELLHOP_Underwater": "#f77f00",
     "BELLHOP_Surface": "#00b4d8",
     "ScooterClean": "#22c55e",
+    "EilatScooter": "#14b8a6",
     "HearMyShip": "#ec4899",
     "target": "#38e08c",
 }
