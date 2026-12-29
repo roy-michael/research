@@ -1,0 +1,175 @@
+\documentclass[journal,onecolumn]{IEEEtran}
+
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{cite}
+\usepackage{hyperref}
+
+\begin{document}
+
+% ==============================================================================
+% TITLE & METADATA
+% ==============================================================================
+\title{Physics-Informed Multi-Head RL for Zero-Shot Underwater Vessel Classification}
+
+\author{---%
+\thanks{(Stage 1: Headings and Sub-headings).}}
+
+\maketitle
+
+\begin{abstract}
+    % [Stage 4] 150--250 word IEEE abstract: problem, physics-informed multi-head PPO, zero-shot sim-to-real evaluation, and key findings.
+\end{abstract}
+
+\begin{IEEEkeywords}
+    Underwater acoustics, vessel classification, physics-informed reinforcement learning, multi-head PPO, sim-to-real transfer, time-in-band fairness, digital phase-locked loop.
+\end{IEEEkeywords}
+
+
+% ==============================================================================
+% SECTION I: INTRODUCTION
+% ==============================================================================
+\section{Introduction}
+    % [Stage 2: bullets -> Stage 3: opening/closing -> Stage 4: text]
+    Motivates zero-shot sim-to-real physics-informed RL for underwater vs.\ surface vessel classification.
+
+
+% ==============================================================================
+% SECTION II: RELATED WORK
+% ==============================================================================
+\section{Related Work}
+    Reviews vessel acoustic signatures alongside existing classifiers and physics-informed RL methods.
+
+    \subsection{Properties of Underwater and Surface Vessel Acoustic Signatures}
+        % [Stage 2: bullets -> Stage 3: opening/closing -> Stage 4: text]
+        Contrasts narrowband electric underwater tones with broadband surface vessel cavitation noise.
+
+    \subsection{Possible Classifiers and Physics-Informed RL Approaches}
+        % [Stage 2: bullets -> Stage 3: opening/closing -> Stage 4: text]
+        Surveys energy detectors, supervised classifiers, and physics-informed RL under domain shift.
+
+
+% ==============================================================================
+% SECTION III: SYSTEM MODEL
+% ==============================================================================
+\section{System Model}
+    Defines the passive acoustic monitoring scenario, acquisition pipeline, and mathematical preliminaries.
+
+    \subsection{System Setup}
+        % [Stage 2: bullets -> Stage 3: opening/closing -> Stage 4: text]
+        Describes single-hydrophone geometry, acoustic propagation, and 60-second episodic framing.
+
+    \subsection{Preliminaries}
+        % [Stage 2: bullets -> Stage 3: opening/closing -> Stage 4: text]
+        Formalizes the MDP formulation, spectral notation, and physical invariance assumptions.
+
+
+% ==============================================================================
+% SECTION IV: METHODOLOGY
+% ==============================================================================
+\section{Methodology}
+    Presents the physics-informed multi-head DRL framework from feature extraction to optimization.
+
+    \subsection{Key Idea}
+        % [Stage 2: bullets -> Stage 3: opening/closing -> Stage 4: text]
+        Embeds invariant physical regime rewards into a simulation-trained multi-head actor-critic.
+
+    \subsection{Build the Reward Function}
+        Extracts physical acoustic descriptors and maps them into bounded multi-objective rewards.
+
+        \subsubsection{Selection of Acoustic Features}
+            % Watershed bandwidth, Digital PLL coherence, Multiscale TiB & Jain's fairness
+            Defines watershed bandwidth, Digital PLL coherence, and multiscale TiB fairness features.
+
+        \subsubsection{Regime Activation Functions and Selective Asymmetry}
+            % tanh vs. exp_decay vs. asymmetric_piecewise; Soft-AND conjunction
+            Compares $\tanh$, exponential, and asymmetric piecewise activations with Soft-AND conjunction.
+
+        \subsubsection{Features Integration}
+            % 7-D stable state vector and 8/9-D multi-objective reward vector
+            Integrates the domain-invariant 7-D stable state vector with the 9-D reward vector.
+
+    \subsection{RL Implementation}
+        Details the multi-head actor-critic architecture and reward-head weighting formulations.
+
+        \subsubsection{Reward Structure and Weighting Formulations}
+            % Fixed Weights, PPO-Lagrangian (w_class=0), Homoscedastic Uncertainty (1/sigma_k^2)
+            Formulates Fixed Weights, PPO-Lagrangian ($w_{\text{class}}=0$), and Uncertainty ($1/\sigma_k^2$) weighting.
+
+        \subsubsection{Implementation Details}
+            % Discrete(2) Categorical PIMLActorCritic, Multi-Head Vector Critic, Gymnasium env
+            Specifies the \texttt{Discrete(2)} \texttt{PIMLActorCritic}, vector critic, and Gymnasium environment.
+
+    \subsection{Decision Algorithm}
+        Presents the clipped policy gradient update and simulation-only training protocol.
+
+        \subsubsection{Policy Gradient with Clipping}
+            % Clipped PPO surrogate and per-head normalized advantages
+            Derives the clipped PPO surrogate using per-head normalized multi-objective advantages.
+
+        \subsubsection{Training Configuration}
+            % Hyperparameters, BELLHOP-only training schedule, 0% real gradient updates
+            Summarizes hyperparameters and BELLHOP-only training with zero real gradient updates.
+
+
+% ==============================================================================
+% SECTION V: RESULTS
+% ==============================================================================
+\section{Results}
+    Evaluates the framework on synthetic BELLHOP data and unseen real-world sea recordings.
+
+    \subsection{Example of Operation}
+        % [Stage 2: bullets -> Stage 3: opening/closing -> Stage 4: text]
+        Illustrates physical feature trajectories and policy decisions over a 60-second episode.
+
+    \subsection{Testing Environment}
+        Describes synthetic and real-world datasets used for training, validation, and held-out testing.
+
+        \subsubsection{Emulation (Synthetic BELLHOP)}
+            % 300 min train, 300 min multi-SNR test (-10 to +15 dB)
+            Details the 300-min BELLHOP training set and 300-min multi-SNR ($-10$ to $+15\text{ dB}$) test set.
+
+        \subsubsection{Real-World Zero-Shot Field Datasets}
+            % HearMyShip (80 min), ScooterClean (50 min), AUV (40 min): 102 min Val / 68 min Test
+            Partitions 170 min of \textit{HearMyShip}, \textit{ScooterClean}, and \textit{AUV} data (102 Val / 68 Test).
+
+    \subsection{Performance Evaluation}
+        Presents quantitative comparisons across weighting schemes, activations, SNR, and ablations.
+
+        \subsubsection{Weighting Method Comparison (tanh and Asymmetric Piecewise)}
+            % Fixed vs. PPO-Lagrangian vs. Uncertainty (+ Physics Only reference)
+            Compares Fixed, PPO-Lagrangian, Uncertainty, and Physics-Only under $\tanh$ and asymmetric piecewise.
+
+        \subsubsection{Regime Activation Function Ablation}
+            % tanh, exp_decay, asymmetric_piecewise, classification_only
+            Evaluates $\tanh$, exponential decay, asymmetric piecewise, and classification-only activations.
+
+        \subsubsection{SNR-Stratified Robustness Analysis}
+            % Multi-SNR BELLHOP and binned Real Held-Out nAP
+            Analyzes class-normalized AP (nAP) across SNR bins on BELLHOP and real held-out recordings.
+
+        \subsubsection{Leave-One-Out Reward Component Ablation}
+            % Impact of removing each reward head one at a time
+            Quantifies each physical reward head's contribution by removing components one at a time.
+
+    \subsection{Discussion}
+        % Sim-to-real generalization, ScooterClean 100% high-SNR analysis, limitations
+        Interprets zero-shot sim-to-real generalization, 100\% \textit{ScooterClean} accuracy, and limitations.
+
+
+% ==============================================================================
+% SECTION VI: CONCLUSION
+% ==============================================================================
+\section{Conclusion}
+    % [Stage 2: bullets -> Stage 3: opening/closing -> Stage 4: text]
+    Summarizes main contributions and outlines embedded buoy deployment and multi-class extensions.
+
+
+% ==============================================================================
+% REFERENCES
+% ==============================================================================
+\bibliographystyle{IEEEtran}
+% \bibliography{references}
+
+\end{document}

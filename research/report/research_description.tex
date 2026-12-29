@@ -1,0 +1,46 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=0.75in]{geometry}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{parskip}
+
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\titleformat{\section}{\large\bfseries}{}{0em}{}[\titlerule]
+\titlespacing*{\section}{0pt}{8pt}{4pt}
+
+\begin{document}
+
+\begin{center}
+    {\Large\bfseries Physics-Informed Deep Reinforcement Learning for Zero-Shot Underwater Acoustic Vessel Classification} \\[4pt]
+    {\normalsize\textit{Research Description}}
+\end{center}
+
+\section{Background \& Motivation}
+Passive acoustic monitoring (PAM) is a primary tool for maritime domain awareness and coastal security. A critical open challenge is reliably distinguishing small, quiet electric underwater vehicles---such as Diver Propulsion Vehicles (DPVs) and Autonomous Underwater Vehicles (AUVs)---from conventional motorized surface vessels. While surface ships radiate loud, broadband propeller cavitation noise, electric underwater vehicles emit weak, narrowband tonal signatures that are easily masked by ambient ocean noise and nearby shipping traffic.
+
+Machine learning classifiers trained on recorded sea data frequently fail when deployed in new environments because they overfit to local background noise, water depth, or specific hydrophone hardware. Collecting and labeling large, balanced datasets across every possible marine environment is both costly and impractical.
+
+\section{Research Objective}
+My research addresses a fundamental question: \textbf{Can an intelligent acoustic classifier be trained entirely on physical ocean simulations and generalize zero-shot to real-world sea trials without any real-world training data?} To achieve this, I develop a Physics-Informed Deep Reinforcement Learning (DRL) framework that embeds invariant underwater acoustic principles directly into the learning process, enabling robust classification in noisy, unseen marine environments.
+
+\section{Methodology}
+Rather than treating raw audio as a black-box classification problem, the framework combines domain-specific signal processing with multi-objective reinforcement learning:
+\begin{itemize}[leftmargin=1.5em, itemsep=3pt, topsep=3pt]
+    \item \textbf{Domain-Invariant Acoustic Features:} From each acoustic recording, we extract physical descriptors that capture the fundamental contrast between underwater and surface sources---specifically, the temporal persistence of narrowband tones across multiple time scales and the spectral width of dominant acoustic lobes---while filtering out features sensitive to recording hardware or short-term noise jitter.
+    \item \textbf{Physics-Informed Multi-Head Reinforcement Learning:} An actor-critic reinforcement learning agent is trained to classify vessels while simultaneously optimizing multiple physics-guided reward objectives. These physical rewards penalize predictions that contradict known acoustic behavior (for example, mistaking a stable, narrowband tonal signature for broadband surface cavitation), guiding the policy toward physically consistent decisions.
+    \item \textbf{Simulation-Only Training (Zero-Shot Sim-to-Real):} The agent is trained exclusively on synthetic acoustic propagation data generated using the BELLHOP underwater ray-tracing simulator across a wide range of signal-to-noise ratios, with zero exposure to real-world sea recordings during training.
+\end{itemize}
+
+\section{Validation \& Impact}
+The trained models are evaluated zero-shot on unseen real-world hydrophone recordings collected across diverse marine environments, including motorized surface vessels (\textit{HearMyShip}), electric diver propulsion vehicles (\textit{ScooterClean}), and autonomous underwater vehicles (\textit{AUV}).
+
+\begin{itemize}[leftmargin=1.5em, itemsep=3pt, topsep=3pt]
+    \item \textbf{Strong Zero-Shot Generalization:} Trained purely in simulation, the framework achieves over \textbf{92\% overall classification accuracy} on held-out real-world sea recordings, including \textbf{100\% accuracy} on underwater DPVs.
+    \item \textbf{Physics Drives Transferability:} Ablation studies show that even when removing direct classification supervision and relying solely on physics-based rewards, the agent maintains over 92\% real-world accuracy---confirming that physical invariants are the primary driver of sim-to-real generalization.
+    \item \textbf{Practical Significance:} By eliminating the dependency on site-specific labeled field data, this work provides a scalable, interpretable foundation for real-time autonomous coastal monitoring and underwater security systems.
+\end{itemize}
+
+\end{document}
