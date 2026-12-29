@@ -65,16 +65,30 @@ def load_real_wav_segment(
     """
     try:
         fs, data = wavfile.read(filepath, mmap=True)
+        n_samples = int(duration_sec * fs)
+        max_start = max(0, len(data) - n_samples)
+        start_idx = min(max(0, int(start_sec * fs)), max_start)
+        chunk = data[start_idx: start_idx + n_samples]
+        if chunk.ndim > 1:
+            chunk = chunk[:, 0]
     except Exception:
-        fs, data = wavfile.read(filepath, mmap=False)
-
-    n_samples = int(duration_sec * fs)
-    max_start = max(0, len(data) - n_samples)
-    start_idx = min(max(0, int(start_sec * fs)), max_start)
-
-    chunk = data[start_idx: start_idx + n_samples]
-    if chunk.ndim > 1:
-        chunk = chunk[:, 0]
+        try:
+            fs, data = wavfile.read(filepath, mmap=False)
+            n_samples = int(duration_sec * fs)
+            max_start = max(0, len(data) - n_samples)
+            start_idx = min(max(0, int(start_sec * fs)), max_start)
+            chunk = data[start_idx: start_idx + n_samples]
+            if chunk.ndim > 1:
+                chunk = chunk[:, 0]
+        except Exception:
+            import soundfile as sf
+            info = sf.info(filepath)
+            fs = float(info.samplerate)
+            n_samples = int(duration_sec * fs)
+            max_start = max(0, int(info.frames) - n_samples)
+            start_idx = min(max(0, int(start_sec * fs)), max_start)
+            chunk, _ = sf.read(filepath, start=start_idx, frames=n_samples, always_2d=True)
+            chunk = chunk[:, 0]
 
     sig = chunk.astype(np.float64)
     sig -= np.mean(sig)
@@ -504,8 +518,8 @@ def build_train_test_real_datasets(
         else:
             wav_files = sorted(glob.glob(os.path.join(ds_dir, "*.wav")))
 
-        n_tr_eps = int(cfg.get("train_eps", dsp_cfg.train_eps_per_dataset))
-        n_te_eps = int(cfg.get("test_eps", dsp_cfg.test_eps_per_dataset))
+        n_tr_eps = max(len(train_files), int(cfg.get("train_eps", dsp_cfg.train_eps_per_dataset)))
+        n_te_eps = max(len(test_files), int(cfg.get("test_eps", dsp_cfg.test_eps_per_dataset)))
 
         if not wav_files:
             print(f"  [Warning] No WAV files found in {ds_dir}; using synthetic fallback for {cfg['name']}.")
@@ -1002,8 +1016,8 @@ def build_real_transfer_datasets(
             train_files = flist[:n_tr]
             test_files = flist[n_tr:]
 
-        n_tr_eps = int(cfg.get("train_eps", dsp_cfg.train_eps_per_dataset))
-        n_te_eps = int(cfg.get("test_eps", dsp_cfg.test_eps_per_dataset))
+        n_tr_eps = max(len(train_files), int(cfg.get("train_eps", dsp_cfg.train_eps_per_dataset)))
+        n_te_eps = max(len(test_files), int(cfg.get("test_eps", dsp_cfg.test_eps_per_dataset)))
         print(
             f"  -> {cfg['name']:<12} ({CLASS_NAMES[cfg['default_class']]:<17}): "
             f"{len(wav_files):4d} WAVs -> {len(train_files):3d} Train ({n_tr_eps} eps) | "
@@ -1019,10 +1033,19 @@ def build_real_transfer_datasets(
             for k in range(num_eps):
                 wf = file_list[k % len(file_list)]
                 try:
-                    fs_hdr, data_mmap = wavfile.read(wf, mmap=True)
+                    import soundfile as sf
+                    total_sec = float(sf.info(wf).duration)
                 except Exception:
-                    fs_hdr, data_mmap = wavfile.read(wf, mmap=False)
-                total_sec = len(data_mmap) / float(fs_hdr)
+                    try:
+                        fs_hdr, data_mmap = wavfile.read(wf, mmap=True)
+                        total_sec = len(data_mmap) / float(fs_hdr)
+                    except Exception:
+                        try:
+                            fs_hdr, data_mmap = wavfile.read(wf, mmap=False)
+                            total_sec = len(data_mmap) / float(fs_hdr)
+                        except Exception as e:
+                            print(f"  [Skip Unreadable WAV] {wf}: {e}", flush=True)
+                            continue
                 if total_sec <= dsp_cfg.segment_duration_sec + 2.0:
                     start_sec = 0.0
                 else:
@@ -1036,11 +1059,11 @@ def build_real_transfer_datasets(
     print(f"  [Transfer Loader] Extracting DSP/TiB features ({len(train_tasks)} train, {len(test_tasks)} test) with {workers} workers...", flush=True)
     if workers > 1:
         with ProcessPoolExecutor(max_workers=workers) as ex:
-            train_dataset = list(ex.map(_extract_real_transfer_worker, train_tasks))
-            test_dataset = list(ex.map(_extract_real_transfer_worker, test_tasks))
+            train_dataset = [r for r in ex.map(_extract_real_transfer_worker, train_tasks) if r.get("steps")]
+            test_dataset = [r for r in ex.map(_extract_real_transfer_worker, test_tasks) if r.get("steps")]
     else:
-        train_dataset = [_extract_real_transfer_worker(t) for t in train_tasks]
-        test_dataset = [_extract_real_transfer_worker(t) for t in test_tasks]
+        train_dataset = [r for r in (_extract_real_transfer_worker(t) for t in train_tasks) if r.get("steps")]
+        test_dataset = [r for r in (_extract_real_transfer_worker(t) for t in test_tasks) if r.get("steps")]
 
     if getattr(dsp_cfg, "use_cache", True):
         try:

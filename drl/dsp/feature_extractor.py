@@ -159,7 +159,9 @@ class OfflineFeatureExtractor:
 
         tib_2s = float(tib_arr[0])
         tib_end = float(tib_arr[-1])
-        delta_tib = float(tib_end - tib_2s)
+        # Normalize drift to a 58s (2s..60s) span so shorter clips (e.g. 20s CPA) share the same scale
+        span_sec = max(1.0, float(valid_wins[-1] - valid_wins[0])) if len(valid_wins) > 1 else 58.0
+        delta_tib = float(np.clip((tib_end - tib_2s) * (58.0 / span_sec), -1.0, 1.0))
         minute_mean_tib = float(np.mean(tib_arr))
         minute_std_tib = float(np.std(tib_arr, ddof=1)) if len(tib_arr) > 1 else 0.0
         minute_fair_tib = self.compute_jains_index(tib_arr)

@@ -46,8 +46,7 @@ METHODS_TO_TEST = (
     ("fixed", "Fixed Weights (Baseline)", "#2563eb"),
     ("lagrangian", "PPO-Lagrangian (Dynamic λ_k)", "#ea580c"),
     ("uncertainty", "Uncertainty Weighting (1/σ_k²)", "#059669"),
-    ("pareto", "Pareto FiLM [s_t, w]", "#7c3aed"),
-    ("physics_only", "Physics Only (w_class = 0)", "#64748b"),
+    ("physics_only", "Physics Only (w_class = 0, footnote)", "#64748b"),
 )
 
 

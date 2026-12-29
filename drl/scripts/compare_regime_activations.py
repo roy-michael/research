@@ -45,11 +45,7 @@ from rl.env import REGIME_ACTIVATIONS  # noqa: E402
 
 ACTIVATIONS_TO_TEST = (
     ("tanh", "Tanh (α=1, Baseline)", "#2563eb"),
-    ("sharp_tanh", "Sharp Tanh (α=4)", "#059669"),
-    ("erf", "Gauss Error (erf)", "#0891b2"),
     ("exp_decay", "Exp Potential Well", "#ea580c"),
-    ("gaussian_decay", "Gaussian Potential Well", "#dc2626"),
-    ("log_ratio", "Log-Ratio tanh(2 ln T/x)", "#7c3aed"),
     ("asymmetric_piecewise", "Asymmetric Piecewise", "#d97706"),
     ("classification_only", "Classification Only (No Phys)", "#111827"),
 )

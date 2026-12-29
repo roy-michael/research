@@ -234,10 +234,12 @@ class AcousticPIMLEnv(gym.Env):
             self.pareto_eval_weights = None
         self.current_pareto_w = np.full(NUM_REWARD_COMPONENTS, 1.0 / NUM_REWARD_COMPONENTS, dtype=np.float32)
 
-        # Enforce Classifier-only assumption by filtering out pure ambient noise / undetected recordings
+        # Enforce Classifier-only assumption by filtering out empty or pure ambient noise recordings
         if filter_noise_only:
             filtered = []
             for rec in dataset:
+                if not rec.get("steps"):
+                    continue
                 meta = rec.get("metadata", {})
                 if meta.get("is_noise_only", False):
                     continue

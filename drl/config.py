@@ -12,7 +12,11 @@ PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-DEFAULT_RECORDINGS_DIR = r"D:\RoyStudies\Recordings"
+DEFAULT_RECORDINGS_DIR = (
+    r"C:\Users\Roy\Recordings"
+    if os.path.exists(r"C:\Users\Roy\Recordings")
+    else r"D:\RoyStudies\Recordings"
+)
 OUTPUT_PLOT_PATH = os.path.join(OUTPUT_DIR, "drl_real_datasets_results.png")
 OUTPUT_FAIRNESS_PLOT_PATH = os.path.join(OUTPUT_DIR, "drl_tib_fairness_reward_results.png")
 OUTPUT_FAIRNESS_HIST_PATH = os.path.join(OUTPUT_DIR, "drl_minute_tib_fairness_histograms.png")
@@ -87,8 +91,8 @@ TRANSFER_DATASET_CONFIGS: List[Dict[str, Any]] = [
         "name": "ScooterClean",
         "rel_path": r"scooter_clean",
         "recursive": True,
-        "train_eps": 30,
-        "test_eps": 20,
+        "train_eps": 45,
+        "test_eps": 30,
         "default_class": CLASS_UNDERWATER,
         "dataset_id": 1,
         "f_low": 300.0,
@@ -101,8 +105,8 @@ TRANSFER_DATASET_CONFIGS: List[Dict[str, Any]] = [
         "name": "AUV",
         "rel_path": r"AUVExp_1_26",
         "recursive": True,
-        "train_eps": 24,
-        "test_eps": 16,
+        "train_eps": 132,
+        "test_eps": 43,
         "default_class": CLASS_UNDERWATER,
         "dataset_id": 2,
         "f_low": 300.0,
@@ -213,7 +217,7 @@ REWARD_COMPONENT_NAMES = (
     "conjunction",
 )
 NUM_REWARD_COMPONENTS = len(REWARD_COMPONENT_NAMES)
-REWARD_WEIGHTS = (0.01, 0.15, 0.15, 0.20, 0.20, 0.35, 0.25, 0.20, 0.30)
+REWARD_WEIGHTS = (0.01, 0.0, 0.15, 0.20, 0.20, 0.35, 0.25, 0.0, 0.30)
 
 # Physics-informed regime parameters: (threshold, signed_scale)
 # Used by `rl.env._continuous_regime_score`:
@@ -269,7 +273,7 @@ class TrainConfig:
     seed: int = 42
     regime_activation: str = "tanh"  # "tanh", "sharp_tanh", "erf", "exp_decay", "gaussian_decay", "log_ratio", "asymmetric_piecewise"
     weighting_mode: str = "fixed"  # "fixed", "lagrangian", "uncertainty", "pareto"
-    lagrangian_class_weight: float = 1.0
+    lagrangian_class_weight: float = 0.0
     lagrangian_lr: float = 0.08
     lagrangian_target_score: float = 0.25
     lagrangian_max_lambda: float = 0.5

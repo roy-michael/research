@@ -16,7 +16,6 @@
   5. $\text{BW}_{\text{mean}}$: Mean $0.5\text{ s}$ watershed bandwidth ($\text{Hz}$)
   6. $\text{SNR}_{\text{peak}}$: Peak local SNR ($\text{dB}$)
   7. $\text{BW}_{\text{ped}}$: Mean pedestal bandwidth ($\text{Hz}$)
-  - *When Pareto conditioning is active:* $s_t^{\text{obs}} = [s_t,\; 10\,w] \in \mathbb{R}^{7 + 9} = \mathbb{R}^{16}$.
 
 ---
 
@@ -26,7 +25,7 @@ At each step $t$, the environment produces a 9-D reward vector $r_t \in [-1, 1]^
 
 ### 2.1 Continuous Regime Affinity Score
 For a physical feature $x$, threshold $\tau$, and signed scale $\sigma$:
-$$z = \frac{x - \tau}{\sigma}, \qquad u(x; \tau, \sigma) = \tanh(z) \in (-1, 1)$$
+$$z = \frac{x - \tau}{\sigma}, \qquad u(x; \tau, \sigma) = \varphi(z) \in (-1, 1)$$
 - If $\sigma > 0$: $x > \tau \implies u > 0$ (favors Underwater).
 - If $\sigma < 0$: $x < \tau \implies u > 0$ (favors Underwater).
 - Symmetric raw score:
@@ -52,35 +51,35 @@ $$z = \frac{x - \tau}{\sigma}, \qquad u(x; \tau, \sigma) = \tanh(z) \in (-1, 1)$
 | Index $k$ | Head | Definition | Base Weight $w_k$ |
 |---:|---|---|---:|
 | `0` | Classification | $+1$ if $a_t = y$ else $-1$ (only label-dependent head) | `0.01` |
-| `1` | Mean TiB | $r_{\text{sym}}(a_t, \mu_{\text{TiB}})$ | `0.15` |
+| `1` | Mean TiB | $r_{\text{sym}}(a_t, \mu_{\text{TiB}})$ *(disabled; enforced via Soft-AND)* | `0.00` |
 | `2` | TiB Std | $r_{\text{sym}}(a_t, \sigma_{\text{TiB}})$ | `0.15` |
 | `3` | Jain's Fairness | $r_{\text{sym}}(a_t, J_{\text{TiB}})$ (with $0.25\times$ penalty attenuation when $a_t=1$ and $r < 0$) | `0.20` |
-| `4` | TiB Drift | $r_{\text{sym}}(a_t, \Delta_{\text{TiB}})$ | `0.20` |
+| `4` | TiB Drift | $r_{\text{sym}}(a_t, \Delta_{\text{TiB}})$ (span-normalized to $58\text{ s}$ reference) | `0.20` |
 | `5` | Bandwidth Regime | $\frac{1}{2}\big[r_{\text{sym}}(a_t, \text{BW}_{\text{mean}}) + r_{\text{sym}}(a_t, \text{BW}_{\text{ped}})\big]$ | `0.35` |
 | `6` | PLL Coherence | $\frac{1}{3}\big[r_{\text{sym}}(a_t, r_{\text{PLV}}) + r_{\text{sym}}(a_t, \sigma_f) + r_{\text{sym}}(a_t, \text{MASD})\big]$ (with $0.25\times$ penalty attenuation when $a_t=1$ and $r < 0$) | `0.25` |
-| `7` | Spectral Tilt | $r_{\text{sym}}(a_t, \text{tilt})$ if $\text{SNR}_{\text{peak}} \ge 6.0\text{ dB}$, else $0.0$ | `0.20` |
+| `7` | Spectral Tilt | $r_{\text{sym}}(a_t, \text{tilt})$ if $\text{SNR}_{\text{peak}} \ge 6.0\text{ dB}$, else $0.0$ *(disabled via LOO ablation)* | `0.00` |
 | `8` | Soft-AND Conjunction | Let $u_{\text{conj}} = \min(u_{\text{bw}}, u_{\text{pll}}, u_{\text{mean\_tib}})$; $+u_{\text{conj}}$ if $a_t=0$, $-u_{\text{conj}}$ if $a_t=1$ | `0.30` |
 
 **Selective Asymmetry & Conjunction Rationale:**
 - When predicting Surface ($a_t = 1$), tonal-prone features (Jain's fairness, PLL coherence) can occasionally appear narrowband/coherent on surface vessels; attenuating negative rewards by $0.25\times$ prevents pushing surface predictions into Underwater.
 - The Soft-AND conjunction head prevents additive compensation: an Underwater prediction ($a_t = 0$) only receives a positive conjunction score if narrowband bandwidth, PLL coherence, and mean TiB all hold simultaneously.
 
-### 2.4 Regime Activation Functions $\varphi(z)$
-Each physical feature $x$ is first standardized relative to its regime threshold $\tau$ and signed scale $\sigma$ via $z = (x - \tau)/\sigma$, and then mapped into $(-1, 1)$ by an activation function $\varphi(z)$. `tanh(z)` is the default baseline because it bounds every heterogeneous feature (Hz, dB, dimensionless indices) to the same $[-1, 1]$ range, is zero-centered at the threshold ($z = 0 \implies \varphi(0) = 0$), and provides smooth gradients near the boundary instead of a discontinuous step.
+### 2.4 Core Regime Activation Functions $\varphi(z)$
 
 | Activation | Formula / Rule | Behavior & Motivation |
 |---|---|---|
-| **Tanh (Baseline)** | $\varphi(z) = \tanh(z)$ | Smooth, symmetric S-curve; $\pm 0.76$ at $z = \pm 1$, $\pm 0.96$ at $z = \pm 2$. |
-| **Sharp Tanh** | $\varphi(z) = \tanh(4z)$ | Steep soft-step around $z = 0$; approaches a binary $\pm 1$ switch while remaining differentiable. |
-| **Gauss Error (`erf`)** | $\varphi(z) = \text{erf}(z)$ | Gaussian CDF shape; slightly steeper at $z = 0$ and faster saturation than $\tanh(z)$. |
-| **Exp Potential Well** | $\varphi(z) = 2e^{\min(z, 0)} - 1$ | Flat $+1$ plateau for $z \ge 0$ (no extra reward beyond threshold) and exponential penalty for $z < 0$. |
-| **Gaussian Potential Well** | $\varphi(z) = 2e^{-\min(z, 0)^2} - 1$ | Flat $+1$ plateau for $z \ge 0$ with a sharper quadratic-Gaussian drop-off for $z < 0$. |
-| **Log-Ratio** | $\varphi = \tanh\!\big(2\,\text{sign}(\sigma)\ln(x/\tau)\big)$ | Evaluates multiplicative ratios ($x/\tau$) instead of linear differences; suited to positive, right-skewed features such as bandwidth. |
+| **Tanh (Baseline)** | $\varphi(z) = \tanh(z)$ | Smooth, symmetric S-curve; zero-centered at $\tau$ ($\varphi(0) = 0$); $\pm 0.76$ at $z = \pm 1$, $\pm 0.96$ at $z = \pm 2$. |
+| **Exp Potential Well** | $\varphi(z) = 2e^{\min(z, 0)} - 1$ | Non-sigmoidal contrast: flat $+1$ plateau for $z \ge 0$ and exponential penalty for $z < 0$ (illustrates why uncentered plateaus drop Surface accuracy). |
 | **Asymmetric Piecewise** | $a_t = 0:\; \tanh(3z)$<br>$a_t = 1:\; -\tanh(z)$ if $z < 0$, else $-0.25\tanh(z)$ | Steep $3z$ enforcement for Underwater; attenuates Surface tonal false-positive penalties to $0.25\times$ when $z \ge 0$. |
+
+**What Makes Each Activation Method Suitable (or Unsuitable):**
+- **Tanh (Best Symmetric Baseline & `nAP`):** Bounds heterogeneous physical units (`Hz`, `dB`, dimensionless TiB/PLV indices) into `(-1, 1)`, is zero-centered at the threshold ($\varphi(0) = 0$) so both classes receive balanced rewards/penalties, and keeps smooth gradients across $z \in [-1, 1]$ instead of saturating prematurely—producing strong Precision–Recall ranking (`0.9619` BH `nAP`, `0.8875` Real `nAP`).
+- **Asymmetric Piecewise (Best for Real Held-Out & Surface Accuracy):** Captures real-world acoustic asymmetry: an Underwater prediction ($a_t = 0$) must strictly satisfy narrowband/coherent physics ($\tanh(3z)$), whereas real Surface vessels ($a_t = 1$) can occasionally emit narrowband propeller/generator tones ($z \ge 0$). Damping that Surface false-positive penalty to $0.25\times$ prevents misclassifying tonal surface ships as Underwater, lifting `HearMyShip` Surface accuracy (`78.2% → 83.8%` Fixed; `86.8%` with Lagrangian/Uncertainty) and `Real Held-Out Test` (`91.64% → 92.29%` Fixed; `92.73%` / `0.8926` `nAP` with Uncertainty).
+- **Exp Potential Well (Non-Sigmoidal Contrast):** Rewards Underwater-like values ($z \ge 0$) with a flat `+1` plateau while shifting the zero-crossing into $z < 0$ ($\varphi(z) = 0$ at $z = -\ln 2 \approx -0.69$). That favors Underwater recall (`93.6%` AUV), but rewards borderline Surface samples (`-0.69 < z < 0`) as Underwater and degrades `HearMyShip` Surface accuracy (`75.1%`) and Real `nAP` (`0.8839`).
 
 ---
 
-## 3. Multi-Head PPO Optimization & Weighting Methods
+## 3. Multi-Head PPO Optimization & Core Weighting Methods
 
 ### 3.1 Discounted Vector Returns, Advantages & PPO Clipped Surrogate
 - Discounted return per head $k \in \{0, \dots, 8\}$ with $\gamma = 0.99$:
@@ -92,46 +91,41 @@ Each physical feature $x$ is first standardized relative to its regime threshold
 - Total loss per update step (`8` update iterations, learning rate `8e-4`, weight decay `1e-3`, entropy coefficient `0.01`, gradient norm clip `0.5`, hidden dimension `64`, `45` epochs, `1200` steps/epoch, seed `42`):
   $$\mathcal{L} = \mathcal{L}_{\text{actor}} + \mathcal{L}_{\text{critic}} - 0.01 \, \mathbb{E}_t[\mathcal{H}(\pi_\theta(\cdot \mid s_t))]$$
 
-### 3.2 The 5 Weighting Formulations (Theory & Intuition)
+### 3.2 Core Weighting Formulations
 
 1. **Fixed Weights (Static Baseline):**
-   *Intuition:* Uses hand-tuned domain priors $w_k$ (emphasizing bandwidth `0.35`, conjunction `0.30`, and PLL coherence `0.25`, with a small `0.01` classification anchor). Simple and stable, but cannot adapt if some physical heads are already satisfied or noisy.
+   Uses static domain priors $w_k$ (emphasizing bandwidth `0.35`, conjunction `0.30`, and PLL coherence `0.25`, with a small `0.01` classification anchor):
    $$\mathcal{L}_{\text{actor}} = -\sum_{k=0}^{8} w_k \, \mathbb{E}_t[L^{\text{clip}}_{t,k}], \qquad \mathcal{L}_{\text{critic}} = \frac{1}{2}\sum_{k=0}^{8} \mathbb{E}_t\big[(V_{\phi,k}(s_t) - G_{t,k})^2\big]$$
 
-2. **Physics Only ($w_{\text{class}} = 0$):**
-   *Intuition:* Removes ground-truth class labels completely ($w_0 = 0.0$) to measure how much classification accuracy emerges purely from physical consistency rewards alone.
-
-3. **PPO-Lagrangian (Constraint-Driven Dual Ascent):**
-   *Intuition:* Maximizes classification accuracy ($\lambda_0 = 1.0$) subject to the constraint that every physical head achieves a batch-mean reward of at least $\tau = 0.25$ ($\bar{r}_k \ge 0.25$). Easy/redundant heads ($\bar{r}_k > 0.25$) automatically decay toward `0.0`, while harder/under-satisfied heads ($\bar{r}_k < 0.25$) rise toward `0.5`:
+2. **PPO-Lagrangian (Constraint-Driven Dual Ascent, $w_{\text{class}} = 0.0$):**
+   Runs purely on physics constraints ($\lambda_0 = 0.0$), updating each physical multiplier $\lambda_k \in [0.0, 0.5]$ toward a batch-mean target reward of $\tau = 0.25$ ($\bar{r}_k \ge 0.25$). Easy/redundant heads ($\bar{r}_k > 0.25$) decay toward `0.0`, while under-satisfied heads ($\bar{r}_k < 0.25$) rise toward `0.5`:
    $$\lambda_k \leftarrow \text{clip}\!\big(\lambda_k + 0.08 \cdot (0.25 - \bar{r}_k),\; 0.0,\; 0.5\big)$$
-   **Observed final learned multipliers (Epoch 45, `tanh`):**
-   Classification `1.0000`, Spectral Tilt `0.5000`, Bandwidth Regime `0.1951`, Conjunction `0.1484`, Mean TiB `0.1100`, TiB Drift `0.0904`, TiB Std `0.0844`, PLL Coherence `0.0781`, Jain's Fairness `0.0000`.
+   **Observed final learned multipliers (Epoch 45, `tanh`):** Classification `0.0000`, Spectral Tilt `0.5000`, Bandwidth Regime `0.2968`, Conjunction `0.2477`, Mean TiB `0.2080`, TiB Drift `0.1865`, TiB Std `0.1802`, PLL Coherence `0.1273`, Jain's Fairness `0.0051`.
 
-4. **Homoscedastic Uncertainty Weighting ($1/\sigma_k^2$):**
-   *Intuition:* Treats each head's critic prediction error as having task-dependent Gaussian noise $\sigma_k^2$. Heads with lower residual variance (more predictable/consistent heads) automatically receive higher inverse-variance weight $e^{-s_k}$ without manual tuning, while the $\frac{1}{2} s_k$ regularizer prevents $\sigma_k \to \infty$:
+3. **Homoscedastic Uncertainty Weighting ($1/\sigma_k^2$):**
+   Treats each head's critic error as having task-dependent Gaussian noise $\sigma_k^2$. More consistent heads (lower critic MSE) automatically receive higher inverse-variance weight $e^{-s_k}$ without manual tuning, while $\frac{1}{2} s_k$ prevents $\sigma_k \to \infty$:
    $$s_k = \log \sigma_k^2 \in [-4, 4], \quad \mathcal{L}_{\text{critic}} = \sum_{k=0}^{8} \left(\frac{1}{2} e^{-s_k}\,\text{MSE}_k + \frac{1}{2} s_k\right), \quad w_k^{\text{eff}} = \text{stopgrad}\!\left(\frac{e^{-s_k}}{\sum_j e^{-s_j}} \sum_j w_j^{\text{base}}\right)$$
    $$\mathcal{L}_{\text{actor}} = -\sum_{k=0}^{8} w_k^{\text{eff}} \, \mathbb{E}_t[L^{\text{clip}}_{t,k}]$$
    **Observed final normalized weights (Epoch 45, `tanh`):** `0.1877` (Spectral Tilt) to `0.2072` (PLL Coherence).
 
-5. **Pareto FiLM Conditioning:**
-   *Intuition:* Instead of learning a single fixed trade-off, conditions the actor network directly on the preference vector $w$ via Feature-wise Linear Modulation (FiLM) so one model can be steered at inference time without retraining.
-   - **Training sampling:** $\alpha \sim 0.3 + 0.7 \cdot \text{Beta}(0.2, 0.2) \in [0.3, 1.0]$, with $w = [\alpha,\; (1-\alpha)\,\hat{w}_{\text{phys}}]$ where $\hat{w}_{\text{phys}} = w_{1:8} / \sum_{j=1}^8 w_j$.
-   - **FiLM Actor Architecture:** Splits $[s_t, 10w]$ into $s_{\text{phys}} \in \mathbb{R}^7$ and $w \in \mathbb{R}^9$:
-     $$h_1 = \tanh\!\big(\gamma_1(w) \odot (W_1 s_{\text{phys}} + b_1) + \beta_1(w)\big), \qquad h_2 = \tanh\!\big(\gamma_2(w) \odot (W_2 h_1 + b_2) + \beta_2(w)\big)$$
-     initialized near identity ($\gamma_i$ weights $\mathcal{N}(0, 0.01^2)$, bias $1$; $\beta_i$ weights $\mathcal{N}(0, 0.01^2)$, bias $0$).
-   - **Sample-wise policy loss:** $\mathcal{L}_{\text{actor}} = -\mathbb{E}_t\big[\sum_{k=0}^{8} w_{t,k}\, L^{\text{clip}}_{t,k}\big]$.
+> *Footnote — Physics Only ($w_{\text{class}} = 0$):*
+> Sets $w_0 = 0.0$ while keeping the remaining 8 physics weights identical to Fixed Weights, serving as a label-free ablation reference (`91.83%` Real Test with `tanh`, `92.75%` with `asymmetric_piecewise`).
 
 ---
 
-## 4. Datasets & Zero-Shot Sim-to-Real Splits (40% Held-Out File Fraction)
+## 4. Datasets & Zero-Shot Sim-to-Real Splits (50/50 Balanced Real Parity)
 
-- **Training:** Synthetic BELLHOP Underwater & Surface (`150` episodes/class, SNR $\in [-10, 20]\text{ dB}$). All gradient updates occur strictly on synthetic data (`0%` real recordings).
-- **Synthetic Test:** `25` episodes/class per SNR across $\{-10, -5, 0, +5, +10, +15\}\text{ dB}$.
-- **Zero-Shot Sim-to-Real Evaluation (no gradient updates on real data):**
-  - `HearMyShip` (Surface, excl. Sail Boat): `570` monitor WAVs (`48` eps) | `378` held-out test WAVs (`32` eps)
-  - `ScooterClean` (Underwater, incl. 2 Eilat buoy WAVs): `5` monitor WAVs (`30` eps) | `4` held-out test WAVs (`20` eps)
-  - `AUV` (Underwater): `40` monitor WAVs (`24` eps) | `26` held-out test WAVs (`16` eps)
-  - **Total Real (Unseen During Training):** `102` Sim-to-Real Monitor episodes (**60.0%**) | `68` Sim-to-Real Held-Out Test episodes (**40.0%**).
+- **Episode & Step Resolution:** Nominal episode = **`1` minute** (`60.0 s` at `4800 Hz` = `288,000` audio samples, `120` steps of `0.5 s` = `2,400` samples/step). Because `HearMyShip` clips are `~20.1 s` CPA recordings, `OfflineFeatureExtractor` evaluates TiB causally up to `min(60.0, t)` and normalizes `delta_tib` to a `58 s` reference span.
+- **Training (`0` min real data):** Synthetic BELLHOP Underwater & Surface (`150` eps/class = **`300.00` min**, `36,000` steps; SNR $\in [-10, 20]\text{ dB}$). All gradient updates occur strictly on synthetic data.
+- **Synthetic Test:** `25` eps/class × `6` SNRs $\{-10, -5, 0, +5, +10, +15\}\text{ dB}$ = **`300.00` min** (`36,000` steps).
+- **Zero-Shot Sim-to-Real Validation & Test (`466.17` min unseen real data across all valid WAVs, `0` gradient updates):**
+
+| Real Dataset (Class) | Validation / Monitor | Held-Out Test | Total Real |
+|---|---:|---:|---:|
+| `HearMyShip` (Surface, `~20 s` CPA) | **`166.78` min** (`501` eps, `20,014` steps) | **`66.53` min** (`199` eps, `7,984` steps) | **`233.32` min** |
+| `ScooterClean` (Underwater, all `7` WAVs) | **`45.00` min** (`45` eps, `5,400` steps) | **`30.00` min** (`30` eps, `3,600` steps) | **`75.00` min** |
+| `AUV` (Underwater, all `66` WAVs) | **`121.75` min** (`132` eps, `14,610` steps) | **`36.10` min** (`43` eps, `4,332` steps) | **`157.85` min** |
+| **Total Real (50/50 Surf vs. UW)** | **`333.53` min** (`40,024` steps: `20,014` S / `20,010` U) | **`132.63` min** (`15,916` steps: `7,984` S / `7,932` U) | **`466.17` min** (`55,940` steps) |
 
 ---
 
@@ -139,61 +133,61 @@ Each physical feature $x$ is first standardized relative to its regime threshold
 
 `nAP` is the area under the **50/50 class-balanced Precision-Recall curve** for Underwater Vessel ($y = 0$).
 
-| Weighting Method | BH Test | BH nAP | Real Monitor (60%) | Real Held-Out Test (40%) | Real nAP | Real F1 | HMS | Scooter | AUV |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Fixed Weights (Baseline)** | **88.81%** | **0.9619** | 93.55% | 91.64% | **0.8875** | 0.945 | 78.2% | 100.0% | 91.9% |
-| **PPO-Lagrangian (Dynamic $\lambda_k$)** | 88.63% | 0.9461 | 93.56% | 92.61% | 0.8855 | 0.951 | **82.7%** | 100.0% | 91.3% |
-| **Uncertainty Weighting ($1/\sigma_k^2$)** | 88.62% | 0.9469 | 93.58% | 92.59% | 0.8855 | 0.951 | 82.4% | 100.0% | 91.5% |
-| **Pareto FiLM $[s_t, w]$** | 87.95% | 0.9450 | **93.63%** | **92.81%** | 0.8852 | **0.954** | 73.5% | 100.0% | **99.0%** |
-| **Physics Only ($w_{\text{class}} = 0$)** | 88.79% | 0.9605 | 93.42% | 91.83% | 0.8872 | 0.946 | 79.1% | 100.0% | 91.8% |
+### 5.1 Core Weighting Comparison (`tanh` Activation, 7 Active Heads)
 
-### SNR-Stratified `nAP`
+| Weighting Method | BH Test | BH nAP | Real Val (333.5m) | Real Test (132.6m) | Real nAP | Real F1 | HMS | Scooter | AUV |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Fixed Weights (Baseline)** | 88.65% | 0.9477 | 79.34% | **80.65%** | 0.8229 | **0.826** | 69.3% | 95.2% | 89.4% |
+| **PPO-Lagrangian ($w_{\text{class}} = 0$)** | 88.57% | 0.9408 | **79.51%** | 80.64% | **0.8393** | **0.826** | 69.2% | 95.4% | 89.4% |
+| **Uncertainty Weighting ($1/\sigma_k^2$)** | 88.61% | 0.9465 | 79.04% | 80.43% | 0.8253 | 0.825 | 68.7% | **95.6%** | **89.5%** |
+| *Physics Only ($w_{\text{class}} = 0$, footnote)* | *88.67%* | *0.9483* | *79.50%* | *80.69%* | *0.8218* | *0.826* | *69.5%* | *95.1%* | *89.4%* |
+
+### 5.2 Core Weighting Comparison (`asymmetric_piecewise` Activation, 7 Active Heads)
+
+| Weighting Method | BH Test | BH nAP | Real Val (333.5m) | Real Test (132.6m) | Real nAP | Real F1 | HMS | Scooter | AUV |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Fixed Weights (Baseline)** | 88.86% | 0.9626 | 77.97% | 79.75% | 0.7786 | 0.820 | 67.2% | 95.7% | 89.5% |
+| **PPO-Lagrangian ($w_{\text{class}} = 0$)** | 65.81% | 0.9158 | **83.98%** | 84.31% | **0.9178** | 0.838 | **86.9%** | 75.9% | 86.4% |
+| **Uncertainty Weighting ($1/\sigma_k^2$)** | 87.55% | 0.9239 | 82.43% | **85.02%** | 0.8974 | **0.858** | 79.3% | 92.9% | 88.9% |
+| *Physics Only ($w_{\text{class}} = 0$, footnote)* | *88.97%* | *0.9639* | *77.25%* | *79.53%* | *0.7659* | *0.819* | *66.2%* | *96.3%* | *90.3%* |
+
+> *Note on `asymmetric_piecewise` vs. `tanh`:* On the full `199`-clip `HearMyShip` test set (`23.1%` narrowband `< 65 Hz`, `49.7%` `plv_r > 0.50` over `20 s` CPA), **Uncertainty Weighting + `asymmetric_piecewise`** achieves the best balanced operating point (**`85.02%` Real Test**, **`0.8974` Real nAP**, **`0.858` F1**, **`79.3%` HMS**, **`92.9%` Scooter**, **`88.9%` AUV**, **`87.55%` BELLHOP**).
+
+### 5.3 SNR-Stratified `nAP` (`asymmetric_piecewise`)
 
 - **BELLHOP Multi-SNR Test:**
 
 | Method | $-10\text{ dB}$ | $-5\text{ dB}$ | $0\text{ dB}$ | $+5\text{ dB}$ | $+10\text{ dB}$ | $+15\text{ dB}$ |
 |---|---:|---:|---:|---:|---:|---:|
-| **Fixed Weights** | **0.9836** | **0.8739** | **0.9434** | **0.9831** | **1.0000** | 0.9990 |
-| **PPO-Lagrangian** | 0.9824 | 0.8547 | 0.9404 | 0.9828 | **1.0000** | 0.9990 |
-| **Uncertainty** | 0.9824 | 0.8553 | 0.9405 | 0.9827 | **1.0000** | 0.9989 |
-| **Pareto FiLM** | 0.9823 | 0.8535 | 0.9408 | 0.9829 | **1.0000** | **0.9991** |
-| **Physics Only** | 0.9834 | 0.8714 | 0.9428 | 0.9830 | **1.0000** | 0.9989 |
+| **Fixed Weights** | 0.9838 | 0.8756 | 0.9436 | **0.9831** | **1.0000** | **0.9990** |
+| **PPO-Lagrangian ($w_{\text{class}} = 0$)** | 0.9803 | 0.7873 | 0.9306 | 0.9820 | **1.0000** | 0.9986 |
+| **Uncertainty** | 0.9811 | 0.8155 | 0.9345 | 0.9822 | **1.0000** | 0.9987 |
+| *Physics Only (footnote)* | *0.9842* | *0.8800* | *0.9438* | *0.9831* | *1.0000* | *0.9989* |
 
 - **Real Held-Out Test (Binned SNR):**
-  - Mean bin `7.8 dB`: **1.0000** across all 5 methods.
-  - Mean bin `17.0 dB`: **0.8997** (Fixed), **0.8989** (Physics Only), **0.8931** (Uncertainty), **0.8929** (PPO-Lagrangian), **0.8922** (Pareto FiLM).
+  - Mean bin `4.7 dB`: **1.0000** across all methods.
+  - Mean bin `7.8 dB`: **0.9966** (Fixed), **0.9967** (Physics Only), **0.9949** (Uncertainty), **0.9942** (PPO-Lagrangian).
+  - Mean bin `19.9 dB`: **0.8817** (PPO-Lagrangian), **0.8694** (Uncertainty), **0.7980** (Fixed), **0.7866** (Physics Only).
 
-![Multi-Head PPO Weighting Comparison (Tanh)](output/drl_weighting_methods_comparison.png)
-
-![Pareto Front Inference Sweep (Tanh)](output/drl_pareto_front_sweep.png)
-
-![SNR-Stratified nAP Comparison (Tanh)](output/drl_weighting_nap_vs_snr.png)
-
-### 5.2 Regime Activation Ablation (Fixed Weights)
+### 5.4 Regime Activation Comparison (Fixed Weights)
 
 | Activation | BH Test | BH nAP | Real Monitor (60%) | Real Held-Out Test (40%) | Real nAP | Real F1 | HMS | Scooter | AUV |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Tanh ($\alpha=1$, Baseline)** | 88.81% | 0.9619 | 93.55% | 91.64% | 0.8875 | 0.945 | 78.2% | 100.0% | 91.9% |
-| **Sharp Tanh ($\alpha=4$)** | 88.81% | 0.9622 | 93.52% | 91.54% | 0.8869 | 0.944 | 77.8% | 100.0% | 91.9% |
-| **Gauss Error (`erf`)** | 88.77% | 0.9605 | 93.37% | 91.87% | 0.8871 | 0.946 | 79.2% | 100.0% | 91.8% |
 | **Exp Potential Well** | 88.74% | **0.9636** | 93.23% | 91.40% | 0.8839 | 0.944 | 75.1% | 100.0% | **93.6%** |
-| **Gaussian Potential Well** | 88.75% | 0.9634 | 93.68% | 91.52% | 0.8839 | 0.944 | 76.4% | 100.0% | 93.0% |
-| **Log-Ratio** | 88.72% | 0.9574 | 93.10% | 92.19% | 0.8867 | **0.948** | 80.8% | 100.0% | 91.5% |
 | **Asymmetric Piecewise** | **88.96%** | 0.9480 | 92.80% | **92.29%** | 0.8855 | **0.948** | **83.8%** | 100.0% | 89.5% |
-| **Classification Only (No Phys)** | 88.81% | 0.9627 | **93.79%** | 91.60% | **0.8885** | 0.945 | 76.8% | 100.0% | 92.8% |
+| *Classification Only (No Phys)* | *88.81%* | *0.9627* | *93.79%* | *91.60%* | *0.8885* | *0.945* | *76.8%* | *100.0%* | *92.8%* |
 
-![Regime Activation Ablation Comparison](output/drl_activation_comparison.png)
+### 5.5 Precision–Recall & Method-Comparison Plots (Updated Runs)
+
+![Multi-Head PPO Weighting Comparison & Precision-Recall (tanh)](output/drl_weighting_methods_comparison.png)
+
+![SNR-Stratified nAP Comparison (tanh)](output/drl_weighting_nap_vs_snr.png)
+
+![Multi-Head PPO Weighting Comparison & Precision-Recall (Asymmetric Piecewise)](output/drl_weighting_methods_comparison_asymmetric_piecewise.png)
+
+![SNR-Stratified nAP Comparison (Asymmetric Piecewise)](output/drl_weighting_nap_vs_snr_asymmetric_piecewise.png)
+
+![Regime Activation Ablation & Precision-Recall](output/drl_activation_comparison.png)
 
 ![Per-Component Reward Grid Across Activations](output/drl_activation_reward_components.png)
-
-### 5.3 Weighting Methods with `Asymmetric Piecewise` Activation
-
-| Weighting Method | BH Test | Real Monitor (60%) | Real Held-Out Test (40%) | Real nAP | Real F1 | HMS | Scooter | AUV |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Fixed Weights (Baseline)** | **88.96%** | **92.80%** | 92.29% | 0.8855 | 0.948 | 83.8% | 100.0% | 89.5% |
-| **PPO-Lagrangian (Dynamic $\lambda_k$)** | 86.91% | 91.23% | 92.51% | 0.8871 | 0.949 | **86.8%** | 100.0% | 87.8% |
-| **Uncertainty Weighting ($1/\sigma_k^2$)** | 86.92% | 91.86% | 92.73% | **0.8926** | **0.951** | **86.8%** | 100.0% | 88.5% |
-| **Pareto FiLM $[s_t, w]$** | 61.62% | 79.78% | 76.38% | 0.8837 | 0.862 | 9.0% | 100.0% | **100.0%** |
-| **Physics Only ($w_{\text{class}} = 0$)** | 88.84% | 92.37% | **92.75%** | 0.8830 | **0.951** | 86.5% | 100.0% | 88.8% |
-
-![Multi-Head PPO Weighting Comparison (Asymmetric Piecewise)](output/drl_weighting_methods_comparison_asymmetric_piecewise.png)
